@@ -1,0 +1,167 @@
+import hashlib
+import json
+import os
+from datetime import timedelta
+from uuid import uuid4
+
+from booking.db import engine, rows, sql
+
+HOLD_SECONDS = int(os.getenv("HOLD_SECONDS", "300"))
+MAX_SEATS = int(os.getenv("MAX_SEATS_PER_USER", "6"))
+
+
+def database_time(db):
+    return sql(db, "SELECT clock_timestamp()").scalar_one()
+
+
+def lock_seats(db, event_id, seat_ids):
+    return sql(db, """
+        SELECT id FROM seats
+        WHERE event_id = :event AND id = ANY(:seats)
+        ORDER BY id FOR NO KEY UPDATE
+    """, event=event_id, seats=seat_ids).scalars().all()
+
+
+def lock_order(db, order_id):
+    return sql(db, "SELECT * FROM orders WHERE id = :id FOR NO KEY UPDATE", id=order_id
+               ).mappings().one_or_none()
+
+
+def order_seats(db, order):
+    return sql(db, """
+        SELECT seat_id FROM order_seats WHERE order_id = :id ORDER BY seat_id
+    """, id=order["id"]).scalars().all()
+
+
+def notify(db, order_id, kind):
+    sql(db, """
+        INSERT INTO notifications (order_id, kind) VALUES (:id, :kind)
+        ON CONFLICT DO NOTHING
+    """, id=order_id, kind=kind)
+
+
+def release(db, order):
+    sql(db, """
+        UPDATE seats SET held_order_id = NULL, expires_at = NULL
+        WHERE event_id = :event AND held_order_id = :order
+    """, event=order["event_id"], order=order["id"])
+
+
+def hold(db, user_id, event_id, seats):
+    if len(seats) > MAX_SEATS:
+        return 409, {"detail": "Seat hold limit exceeded"}
+    sql(db, "SELECT id FROM users WHERE id = :user FOR NO KEY UPDATE", user=user_id)
+    if len(lock_seats(db, event_id, seats)) != len(seats):
+        return 404, {"detail": "Seat not found"}
+    now = database_time(db)
+    held = sql(db, """
+        SELECT count(*) FROM seats AS s JOIN orders AS o ON o.id = s.held_order_id
+        WHERE o.user_id = :user AND s.expires_at > :now
+    """, user=user_id, now=now).scalar_one()
+    if held + len(seats) > MAX_SEATS:
+        return 409, {"detail": "Seat hold limit exceeded"}
+
+    order_id = uuid4()
+    expires = now + timedelta(seconds=HOLD_SECONDS)
+    sql(db, """
+        INSERT INTO orders (id, user_id, event_id, created_at, expires_at)
+        VALUES (:order, :user, :event, :now, :expires)
+    """, order=order_id, user=user_id, event=event_id, now=now, expires=expires)
+    sql(db, """
+        INSERT INTO order_seats (order_id, event_id, seat_id)
+        SELECT :order, :event, id FROM unnest(CAST(:seats AS integer[])) AS ids(id)
+    """, order=order_id, event=event_id, seats=seats)
+    claimed = sql(db, """
+        UPDATE seats AS s SET held_order_id = :order, expires_at = :expires
+        WHERE s.event_id = :event AND s.id = ANY(:seats)
+          AND (s.expires_at IS NULL OR s.expires_at <= :now)
+          AND NOT EXISTS (SELECT 1 FROM confirmed_seats AS c
+                          WHERE c.event_id = s.event_id AND c.seat_id = s.id)
+    """, order=order_id, expires=expires, event=event_id, seats=seats, now=now)
+    if claimed.rowcount != len(seats):
+        raise SeatConflict
+    return 201, {"order_id": str(order_id), "expires_at": expires.isoformat(), "seat_ids": seats}
+
+
+class SeatConflict(Exception):
+    pass
+
+
+def checkout(db, user_id, order_id):
+    order = lock_order(db, order_id)
+    if not order or order["user_id"] != user_id:
+        return 404, {"detail": "Order not found"}
+    seats = order_seats(db, order)
+    lock_seats(db, order["event_id"], seats)
+    now = database_time(db)
+    started = sql(db, """
+        UPDATE orders SET checkout_started_at = COALESCE(checkout_started_at, :now),
+                          next_reconcile_at = COALESCE(next_reconcile_at, :now)
+        WHERE id = :id AND status = 'PENDING_PAYMENT' AND expires_at > :now
+          AND NOT EXISTS (
+            SELECT 1 FROM order_seats AS os
+            JOIN seats AS s ON (s.event_id, s.id) = (os.event_id, os.seat_id)
+            WHERE os.order_id = :id AND
+                (s.held_order_id IS DISTINCT FROM :id OR s.expires_at <= :now)
+          )
+    """, id=order_id, now=now)
+    if not started.rowcount:
+        return 409, {"detail": "Order has no active hold"}
+    return 202, {"order_id": str(order_id), "status": "PENDING_PAYMENT"}
+
+
+def idempotent(user, operation, key, payload, action):
+    request_hash = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+    params = {"user": user, "op": operation, "key": key}
+    with engine.begin() as db:
+        inserted = sql(db, """
+            INSERT INTO idempotency (user_id, operation, key, request_hash)
+            VALUES (:user, :op, :key, :digest) ON CONFLICT DO NOTHING
+        """, **params, digest=request_hash)
+        if not inserted.rowcount:
+            record = sql(db, """
+                SELECT request_hash, status_code, body FROM idempotency
+                WHERE user_id = :user AND operation = :op AND key = :key
+            """, **params).mappings().one()
+            if record["request_hash"] != request_hash:
+                return 409, {"detail": "Idempotency key already used with another request"}
+            return record["status_code"], record["body"]
+
+        try:
+            with db.begin_nested():
+                status, body = action(db)
+        except SeatConflict:
+            status, body = 409, {"detail": "At least one seat is unavailable"}
+        sql(db, """
+            UPDATE idempotency SET status_code = :status, body = CAST(:body AS jsonb)
+            WHERE user_id = :user AND operation = :op AND key = :key
+        """, **params, status=status, body=json.dumps(body))
+        return status, body
+
+
+def cancel(db, user_id, order_id):
+    order = lock_order(db, order_id)
+    if not order or order["user_id"] != user_id:
+        return 404, {"detail": "Order not found"}
+    lock_seats(db, order["event_id"], order_seats(db, order))
+    now = database_time(db)
+    updated = sql(db, """
+        UPDATE orders SET status = 'EXPIRED', cancelled_at = :now
+        WHERE id = :id AND status = 'PENDING_PAYMENT' AND expires_at > :now
+    """, id=order_id, now=now)
+    if not updated.rowcount:
+        return 409, {"detail": "Order has no active hold"}
+    release(db, order)
+    notify(db, order_id, "EXPIRED")
+    return 200, {"status": "EXPIRED"}
+
+
+def history(db, user_id):
+    return rows(db, """
+        SELECT o.id, o.event_id, o.created_at, o.expires_at,
+            CASE WHEN o.status = 'PENDING_PAYMENT' AND o.expires_at <= clock_timestamp()
+                THEN 'EXPIRED' ELSE o.status END AS status,
+            array_agg(os.seat_id ORDER BY os.seat_id) AS seat_ids
+        FROM orders o JOIN order_seats os ON os.order_id = o.id
+        WHERE o.user_id = :user GROUP BY o.id ORDER BY o.created_at DESC
+    """, user=user_id)

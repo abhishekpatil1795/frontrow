@@ -1,0 +1,80 @@
+x-booking: &booking
+  image: ticket-booking:local
+  build: .
+  environment: &booking-env
+    DATABASE_URL: postgresql+psycopg://booking:booking@postgres:5432/booking
+    REDIS_URL: redis://redis:6379/0
+    JWT_SECRET: ${JWT_SECRET:-local-only-change-this-signing-key}
+    PROVIDER_TOKEN: ${PROVIDER_TOKEN:-local-provider-control}
+    WEBHOOK_SECRET: ${WEBHOOK_SECRET:-local-webhook-secret}
+    HOLD_SECONDS: ${HOLD_SECONDS:-300}
+    DEMO_PAYMENT_ENABLED: ${DEMO_PAYMENT_ENABLED:-true}
+    USER_RATE_LIMIT: ${USER_RATE_LIMIT:-60}
+    IP_RATE_LIMIT: ${IP_RATE_LIMIT:-180}
+    DEMO_PASSWORD: ${DEMO_PASSWORD:-demo-booking}
+    ADMIN_PASSWORD: ${ADMIN_PASSWORD:-admin-booking}
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: booking
+      POSTGRES_PASSWORD: booking
+      POSTGRES_DB: booking
+    volumes:
+      - database:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U booking -d booking"]
+      interval: 1s
+      timeout: 3s
+      retries: 40
+  redis:
+    image: redis:7-alpine
+  migrate:
+    <<: *booking
+    command: ["sh", "-c", "alembic upgrade head && python -m booking.seed"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+  provider:
+    <<: *booking
+    command: ["uvicorn", "booking.mock_provider:app", "--host", "0.0.0.0", "--port", "3101"]
+    volumes:
+      - payments:/data
+    ports:
+      - "127.0.0.1:3101:3101"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:3101/health')"]
+      interval: 2s
+      timeout: 2s
+      retries: 20
+  app:
+    <<: *booking
+    command: ["uvicorn", "booking.api:app", "--host", "0.0.0.0", "--port", "3000", "--backlog", "2048"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      provider:
+        condition: service_healthy
+    ports:
+      - "3000:3000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:3000/health')"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+  worker:
+    <<: *booking
+    command: ["python", "-m", "booking.worker"]
+    depends_on:
+      app:
+        condition: service_healthy
+  k6:
+    image: grafana/k6:1.2.3
+    profiles: ["load"]
+    environment:
+      API_URL: http://app:3000
+      NO_PROXY: app,provider
+      no_proxy: app,provider
+volumes:
+  database:
+  payments:

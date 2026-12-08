@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f7f7f3">
+  <meta name="description" content="Choose your seats and manage your bookings with Frontrow.">
+  <title>Frontrow · Seat booking</title>
+  <link rel="icon" href="/static/frontrow.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/frontrow.css">
+  <script src="/static/htmx.min.js" defer></script>
+  <script src="/static/frontrow.js" defer></script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="shell nav">
+      <a class="brand" href="/" aria-label="Frontrow home"><img src="/static/frontrow.svg" alt="">frontrow<span>.</span></a>
+      <nav aria-label="Main navigation">
+        <button id="orders-trigger" class="quiet" type="button">My bookings</button>
+        <button id="admin-trigger" class="quiet" type="button" hidden>Admin</button>
+        <button id="account-trigger" class="subtle" type="button">Sign in</button>
+        <button id="signout" class="quiet" type="button" hidden>Sign out</button>
+      </nav>
+    </div>
+  </header>
+  <main class="shell">
+    <section class="hero" aria-labelledby="event-title">
+      <div class="hero-content">
+        <h1 id="event-title">Live at the Meridian</h1>
+        <p>Pick your seats for the show.</p>
+      </div>
+    </section>
+    <div class="workspace">
+      <section class="card theatre" aria-labelledby="map-heading">
+        <header class="card-head">
+          <div>
+            <h2 id="map-heading">Choose your seats</h2>
+            <p id="availability" role="status">Loading the seating chart…</p>
+          </div>
+          <label class="event-picker" hidden>Event <select id="event" aria-label="Event"></select></label>
+        </header>
+        <div class="auditorium">
+          <div class="stage"><span>STAGE</span></div>
+          <div id="grid" aria-label="Seat selection"></div>
+        </div>
+        <ul class="legend" aria-label="Seat states">
+          <li><i class="legend-available"></i>Available</li>
+          <li><i class="legend-selected"></i>Selected</li>
+          <li><i class="legend-held"></i>Held</li>
+          <li><i class="legend-booked"></i>Booked</li>
+        </ul>
+      </section>
+      <aside class="card summary" aria-labelledby="summary-title">
+        <header>
+          <h2 id="summary-title">Your booking</h2>
+          <p id="summary-caption">Select one or more seats to begin.</p>
+        </header>
+        <div id="selected-seats" class="selected-list">
+          <div class="empty-selection">Your selected seats will appear here.</div>
+        </div>
+        <div class="count-row"><span>Seats</span><strong id="seat-count">0</strong></div>
+        <p id="hold-clock" class="hold-clock" hidden></p>
+        <button id="primary-action" class="primary" type="button" disabled>Hold seats</button>
+        <button id="cancel-hold" class="quiet cancel" type="button" hidden>Release hold</button>
+        <p id="notice" class="notice" role="status"></p>
+      </aside>
+    </div>
+  </main>
+  <dialog id="account-dialog" aria-labelledby="account-title">
+    <div class="dialog-head"><h2 id="account-title">Sign in</h2><button class="icon-button" data-close type="button" aria-label="Close dialog">×</button></div>
+    <form id="account-form">
+      <label>Username<input name="username" autocomplete="username" required minlength="3" maxlength="60"></label>
+      <label>Password<input name="password" type="password" autocomplete="current-password" required minlength="8" maxlength="128"></label>
+      <button id="auth-submit" type="submit" class="primary">Sign in</button>
+      <button id="auth-mode" type="button" class="quiet">Create an account</button>
+      <p id="auth-error" class="notice error" role="alert"></p>
+    </form>
+  </dialog>
+  <dialog id="orders-dialog" aria-labelledby="orders-title">
+    <div class="dialog-head"><h2 id="orders-title">My bookings</h2><button class="icon-button" data-close type="button" aria-label="Close dialog">×</button></div>
+    <div id="order-list" class="order-list"></div>
+    <button id="refresh-orders" class="subtle" type="button">Refresh bookings</button>
+    <p id="orders-error" class="notice error" role="alert"></p>
+  </dialog>
+  <dialog id="admin-dialog" aria-labelledby="admin-title">
+    <div class="dialog-head"><h2 id="admin-title">Admin</h2><button class="icon-button" data-close type="button" aria-label="Close dialog">×</button></div>
+    <div class="dialog-actions"><button id="admin-stats" type="button" class="subtle">Refresh stats</button><button id="admin-metrics" type="button" class="quiet">Latency metrics</button></div>
+    <pre id="admin-output" aria-live="polite"></pre>
+  </dialog>
+</body>
+</html>

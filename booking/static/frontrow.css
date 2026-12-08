@@ -1,0 +1,135 @@
+:root {
+  font-family: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  color: #171723;
+  background: #f7f7f3;
+  font-synthesis: none;
+  --ink: #171723;
+  --muted: #646473;
+  --purple: #4937cf;
+  --purple-dark: #3625b8;
+  --line: #e8e6ee;
+}
+* { box-sizing: border-box }
+body { margin: 0 }
+[hidden] { display: none !important }
+button, input, select { font: inherit }
+button { cursor: pointer }
+button:disabled { cursor: default }
+:focus-visible { outline: 3px solid #5949e3; outline-offset: 3px }
+.shell { max-width: 1296px; margin-inline: auto; padding-inline: 36px }
+.site-header { border-bottom: 1px solid #eeedf0; background: #fff }
+.nav { min-height: 72px; display: flex; justify-content: space-between; align-items: center; gap: 16px }
+.brand { display: inline-flex; gap: 9px; align-items: center; color: var(--ink); font-weight: 840; font-size: 24px; letter-spacing: -.075em; text-decoration: none }
+.brand img { width: 34px; height: 34px }
+.brand span { color: var(--purple); margin-left: -8px }
+nav, .dialog-actions { display: flex; gap: 9px; align-items: center }
+.quiet, .subtle, .primary, .icon-button {
+  border-radius: 10px; border: 1px solid transparent; padding: 10px 15px;
+  background: transparent; color: var(--ink); font-weight: 675; font-size: .875rem;
+}
+.quiet:hover, .icon-button:hover { background: #f2f0f9 }
+.subtle { background: #fff; border-color: #e5e1ee }
+.subtle:hover { background: #f8f6ff; border-color: #bbb0f4 }
+main.shell { padding-top: 26px; padding-bottom: 52px }
+.hero {
+  overflow: hidden; min-height: 265px; display: flex; align-items: end; border-radius: 23px;
+  color: #fff; background-color: #151534;
+  background-image: linear-gradient(90deg, #121126 0%, #141230ce 29%, #211d470e 82%),
+                    linear-gradient(0deg, #10102765, transparent 64%), url("/static/meridian.webp");
+  background-size: cover; background-position: center 54%;
+}
+.hero-content { padding: 40px 44px 37px; max-width: 680px }
+.hero h1 { font-size: clamp(2.65rem, 5.25vw, 4.85rem); line-height: .99; margin: 0; letter-spacing: -.078em; text-wrap: balance }
+.hero p { margin: 17px 0 0; color: #e2def3; font-size: clamp(.94rem, 1.5vw, 1.08rem) }
+.workspace { display: grid; grid-template-columns: minmax(0, 1fr) minmax(275px, .41fr); gap: 22px; align-items: start; margin-top: 23px }
+.card { border: 1px solid var(--line); border-radius: 19px; background: #fff; box-shadow: 0 2px 3px #22223906 }
+.theatre { padding: 25px 29px 21px }
+.card-head { display: flex; justify-content: space-between; align-items: center; gap: 12px }
+h2 { margin: 0; line-height: 1.12; font-size: 1.44rem; letter-spacing: -.041em }
+.card p { margin: 8px 0 0; font-size: .88rem; color: var(--muted); line-height: 1.45 }
+.event-picker { color: var(--muted); font-size: .77rem; font-weight: 680 }
+select { display: block; max-width: 190px; margin-top: 4px; border: 1px solid var(--line); border-radius: 8px; background: #fff; padding: 8px }
+.auditorium { max-width: 565px; margin: 26px auto 0 }
+.stage {
+  display: grid; place-items: center; height: 40px; margin: 0 13% 20px;
+  color: #5e4d9b; border-top: 3px solid #bcaefd; border-radius: 50% 50% 8px 8px / 35% 35% 8px 8px;
+  background: linear-gradient(180deg, #ede7ff, #f8f6ff 76%, #fff);
+  font-size: .68rem; letter-spacing: .24em; font-weight: 800;
+}
+#grid { display: grid; gap: 7px }
+.seat-row { display: grid; grid-template-columns: 19px repeat(4,minmax(0,1fr)) minmax(12px,.52fr) repeat(4,minmax(0,1fr)) 19px; align-items: center; gap: 7px }
+.row-name { grid-row: 1; color: #737282; text-align: center; font-weight: 730; font-size: .75rem }
+.row-name:last-child { grid-column: 11 }
+.seat {
+  grid-row: 1; display: grid; place-items: center; height: 37px; padding: 0;
+  color: #463397; border: 1px solid #dcd7fb; border-bottom-width: 3px; border-radius: 8px;
+  background: #f3f0ff; font-size: .76rem; font-weight: 720;
+}
+.seat:hover:enabled { background: #e4dcff; border-color: #aa96f7 }
+.seat[aria-pressed=true] { background: var(--purple); border-color: #392ab8; color: #fff }
+.seat[aria-pressed=true]:hover { background: var(--purple-dark); border-color: #392ab8 }
+.seat[data-state=HELD] { color: #845419; border-color: #f0dbb6; background: #fdf3de }
+.seat[data-state=BOOKED] { color: #666672; border-color: #e6e5eb; background: #eeedf2; text-decoration: line-through }
+.legend { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px 16px; margin: 20px 0 0; padding: 0; list-style: none; color: #555463; font-size: .77rem }
+.legend li { display: inline-flex; gap: 6px; align-items: center }
+.legend i { width: 12px; height: 12px; border-radius: 4px; border: 1px solid transparent }
+.legend .legend-available { background: #f3f0ff; border-color: #c7baf4 }
+.legend .legend-selected { background: var(--purple) }
+.legend .legend-held { background: #fdf0d5; border-color: #e5c894 }
+.legend .legend-booked { background: #eeedf2; border-color: #d2d0db }
+.summary { padding: 23px; position: sticky; top: 18px }
+.selected-list { margin: 19px 0; display: flex; flex-wrap: wrap; gap: 7px }
+.empty-selection { display: grid; place-items: center; min-height: 70px; padding: 12px; width: 100%; text-align: center; border: 1px dashed #dcd8e9; border-radius: 11px; color: #696676; background: #fcfbfe; font-size: .81rem }
+.seat-chip { padding: 5px 9px; background: #efebff; color: #3d2da5; border-radius: 7px; font-size: .83rem; font-weight: 750 }
+.count-row { display: flex; justify-content: space-between; align-items: center; border-top: 1px solid var(--line); padding: 15px 0; font-size: .9rem }
+.count-row strong { font-size: 1.06rem }
+.primary { display: block; width: 100%; min-height: 44px; background: var(--purple); color: #fff }
+.primary:hover:enabled { background: var(--purple-dark) }
+.primary:disabled { background: #e9e5f4; color: #655c78 }
+.cancel { display: block; width: 100%; margin-top: 5px }
+.card .hold-clock { color: #764418; background: #fff6e4; border-radius: 8px; padding: 7px 9px; margin: 0 0 11px; font-weight: 730; font-variant-numeric: tabular-nums }
+.card .notice:empty, .notice:empty { display: none }
+.card .notice, .notice { color: #4e3bb2; font-size: .82rem; line-height: 1.45 }
+.card .error, .error { color: #a22540 }
+dialog { width: min(480px, calc(100% - 28px)); max-height: 85dvh; border: 1px solid var(--line); border-radius: 20px; padding: 24px; box-shadow: 0 20px 70px #15122b39 }
+dialog::backdrop { background: #201b37a3 }
+.dialog-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px }
+.icon-button { padding: 4px 10px; font-size: 1.4rem }
+#account-form { display: grid; gap: 10px }
+#account-form label { display: grid; gap: 5px; font-size: .86rem; font-weight: 650 }
+#account-form input { border: 1px solid #d8d4e3; border-radius: 9px; padding: 9px; min-width: 0 }
+.order-list { display: grid; gap: 8px; margin-bottom: 15px }
+.order { display: grid; gap: 6px; border: 1px solid var(--line); padding: 11px; border-radius: 9px }
+.order-top { display: flex; justify-content: space-between; align-items: center; gap: 8px }
+.order small, .order-list > p { color: var(--muted) }
+.order-state { font-size: .72rem; font-weight: 750; padding: 3px 7px; background: #f0ecfc; color: #47347c; border-radius: 5px }
+.order-state[data-status=CONFIRMED] { background: #e0f5e9; color: #1c5f3e }
+#admin-output { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 50vh; overflow: auto; font-size: .75rem }
+@media (max-width: 820px) {
+  .shell { padding-inline: 22px }
+  .workspace { grid-template-columns: minmax(0, 1fr) minmax(220px, .55fr); gap: 13px }
+  .theatre, .summary { padding: 18px }
+  .seat-row { gap: 4px }
+}
+@media (max-width: 640px) {
+  .shell { padding-inline: 13px }
+  .nav { min-height: 61px; gap: 5px }
+  .brand { font-size: 21px; gap: 5px }
+  .brand img { width: 29px; height: 29px }
+  .brand span { margin-left: -4px }
+  nav { gap: 2px; flex-wrap: wrap; justify-content: flex-end }
+  nav button { padding-inline: 7px !important; font-size: .76rem !important }
+  main.shell { padding-top: 13px }
+  .hero { min-height: 188px; border-radius: 15px; background-position: 60% center }
+  .hero-content { padding: 17px 19px }
+  .hero h1 { font-size: clamp(2.35rem, 9vw, 3.85rem) }
+  .hero p { margin-top: 10px }
+  .workspace { grid-template-columns: minmax(0, 1fr); margin-top: 12px }
+  .theatre, .summary { border-radius: 14px; padding: 15px }
+  .summary { position: static }
+  .card-head { align-items: start }
+  h2 { font-size: 1.23rem }
+  .auditorium { margin-top: 20px }
+  .stage { margin-bottom: 12px }
+  select { max-width: 120px }
+}

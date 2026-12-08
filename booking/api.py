@@ -1,0 +1,245 @@
+import hmac
+import os
+import time
+from pathlib import Path
+from typing import Annotated
+from uuid import UUID
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from prometheus_client import CONTENT_TYPE_LATEST, Histogram, generate_latest
+from pydantic import BaseModel, Field, ValidationError
+
+from booking import orders
+from booking.auth import admin_only, identity, password_hash, token, verify_password
+from booking.db import engine, rows, sql
+from booking.optimization import rate_limit, seat_layout
+from booking.payment import ProviderEvent, provider, signature, webhook
+
+app = FastAPI(title="Frontrow booking")
+STATIC = Path(__file__).with_name("static")
+app.mount("/static", StaticFiles(directory=STATIC), name="static")
+DEMO_PAYMENT_ENABLED = os.getenv("DEMO_PAYMENT_ENABLED", "true").lower() == "true"
+User = Annotated[dict, Depends(identity)]
+Admin = Annotated[dict, Depends(admin_only)]
+Key = Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=128)]
+latency = Histogram("booking_http_duration_seconds", "HTTP request latency", ["route", "status"])
+
+
+@app.middleware("http")
+async def measure(request, call_next):
+    start = time.monotonic()
+    status = 500
+    try:
+        response = await call_next(request)
+        status = response.status_code
+        return response
+    finally:
+        route = getattr(request.scope.get("route"), "path", "unmatched")
+        latency.labels(route, status).observe(time.monotonic() - start)
+
+
+class Credentials(BaseModel):
+    username: str = Field(min_length=3, max_length=60, pattern=r"^[a-zA-Z0-9_.-]+$")
+    password: str = Field(min_length=8, max_length=128)
+
+
+class Hold(BaseModel):
+    seat_ids: list[Annotated[int, Field(gt=0, le=2147483647)]] = Field(min_length=1, max_length=100)
+
+
+@app.get("/", include_in_schema=False)
+def index():
+    return FileResponse(Path(__file__).with_name("index.html"))
+
+
+@app.get("/booking-options")
+def booking_options():
+    return {"demo_payment_enabled": DEMO_PAYMENT_ENABLED}
+
+
+@app.get("/health")
+def health():
+    with engine.connect() as db:
+        sql(db, "SELECT 1")
+    return {"ok": True}
+
+
+@app.post("/auth/register", status_code=201)
+def register(credentials: Credentials, request: Request):
+    rate_limit(request)
+    digest = password_hash(credentials.password)
+    with engine.begin() as db:
+        user_id = sql(db, """
+            INSERT INTO users (username, password_hash) VALUES (:username, :digest)
+            ON CONFLICT DO NOTHING RETURNING id
+        """, username=credentials.username, digest=digest).scalar_one_or_none()
+        if user_id is None:
+            raise HTTPException(409, "Username already exists")
+    return {"access_token": token(user_id, False)}
+
+
+@app.post("/auth/login")
+def login(credentials: Credentials, request: Request):
+    rate_limit(request)
+    with engine.connect() as db:
+        user = sql(db, "SELECT * FROM users WHERE username = :name",
+                   name=credentials.username).mappings().one_or_none()
+    if not user or not verify_password(credentials.password, user["password_hash"]):
+        raise HTTPException(401, "Invalid credentials")
+    return {"access_token": token(user["id"], user["is_admin"])}
+
+
+@app.get("/events")
+def events():
+    with engine.connect() as db:
+        return [dict(r) for r in rows(db, "SELECT id, name FROM events ORDER BY id")]
+
+
+@app.get("/events/{event_id}/seats")
+def seats(event_id: int, request: Request):
+    with engine.connect() as db:
+        def load():
+            return sql(db, "SELECT id FROM seats WHERE event_id = :event ORDER BY id",
+                       event=event_id).scalars().all()
+
+        layout = seat_layout(event_id, load)
+        states = rows(db, """
+            WITH db_time AS MATERIALIZED (SELECT clock_timestamp() AS now)
+            SELECT s.id, CASE WHEN c.seat_id IS NOT NULL THEN 'BOOKED'
+                       ELSE 'HELD' END AS state,
+                   CASE WHEN c.seat_id IS NULL THEN s.expires_at END AS expires_at
+            FROM seats s CROSS JOIN db_time
+            LEFT JOIN confirmed_seats c ON (c.event_id, c.seat_id) = (s.event_id, s.id)
+            WHERE s.event_id = :event AND (c.seat_id IS NOT NULL OR s.expires_at > db_time.now)
+        """, event=event_id)
+    dynamic = {r["id"]: dict(r) for r in states}
+    grid = [dynamic.get(i, {"id": i, "state": "AVAILABLE", "expires_at": None}) for i in layout]
+    if request.headers.get("HX-Request") == "true":
+        return HTMLResponse(render_seat_grid(grid), headers={"Vary": "HX-Request"})
+    return JSONResponse([
+        {**seat, "expires_at": seat["expires_at"].isoformat() if seat["expires_at"] else None}
+        for seat in grid
+    ], headers={"Vary": "HX-Request"})
+
+
+def render_seat_grid(grid):
+    fragments = []
+    for offset in range(0, len(grid), 8):
+        row = grid[offset:offset + 8]
+        row_number = offset // 8
+        row_name = chr(65 + row_number) if row_number < 26 else str(row_number + 1)
+        fragments.append(f'<div class="seat-row"><span class="row-name" aria-hidden="true">{row_name}</span>')
+        for index, seat in enumerate(row):
+            column = index + 2 + (index >= 4)
+            label = f"{row_name}{index + 1}"
+            state = seat["state"]
+            disabled = "disabled" if state != "AVAILABLE" else ""
+            fragments.append(
+                f'<button type="button" class="seat" style="grid-column:{column}" '
+                f'data-seat="{seat["id"]}" data-label="{label}" data-state="{state}" '
+                f'aria-label="Seat {label}, {state.lower()}" aria-pressed="false" {disabled}>'
+                f'{index + 1}</button>'
+            )
+        fragments.append(f'<span class="row-name" aria-hidden="true">{row_name}</span></div>')
+    return "".join(fragments)
+
+
+@app.post("/events/{event_id}/holds", status_code=201)
+def hold(event_id: int, payload: Hold, user: User, key: Key, request: Request):
+    rate_limit(request, user["id"])
+    seats = sorted(payload.seat_ids)
+    if len(set(seats)) != len(seats):
+        raise HTTPException(422, "Duplicate seat IDs")
+    status, body = orders.idempotent(
+        user["id"], "hold", key, [event_id, seats],
+        lambda db: orders.hold(db, user["id"], event_id, seats),
+    )
+    return JSONResponse(dict(sorted(body.items())), status_code=status)
+
+
+@app.post("/orders/{order_id}/checkout", status_code=202)
+def checkout(order_id: UUID, user: User, key: Key, request: Request):
+    rate_limit(request, user["id"])
+    status, body = orders.idempotent(
+        user["id"], "checkout", key, str(order_id),
+        lambda db: orders.checkout(db, user["id"], order_id),
+    )
+    if status == 202:
+        provider("PUT", f"/payments/{order_id}")
+    return JSONResponse(dict(sorted(body.items())), status_code=status)
+
+
+@app.post("/orders/{order_id}/demo-payment", status_code=202)
+def demo_payment(order_id: UUID, user: User, request: Request):
+    if not DEMO_PAYMENT_ENABLED:
+        raise HTTPException(404)
+    rate_limit(request, user["id"])
+    with engine.connect() as db:
+        order = sql(db, """
+            SELECT status, cancelled_at, refund_due
+            FROM orders WHERE id = :id AND user_id = :user AND checkout_started_at IS NOT NULL
+        """, id=order_id, user=user["id"]).mappings().one_or_none()
+    if not order:
+        raise HTTPException(404, "Payment intent not found")
+    if order["status"] == "CONFIRMED":
+        return {"accepted": True}
+    if order["status"] not in {"PENDING_PAYMENT", "EXPIRED"} or order["cancelled_at"] or order["refund_due"]:
+        raise HTTPException(409, "This order cannot take a demo payment")
+    result = provider("POST", f"/control/{order_id}", json={"status": "succeeded"})
+    if not result:
+        raise HTTPException(503, "The mock payment service is unavailable. Try again.")
+    return {"accepted": True}
+
+
+@app.post("/orders/{order_id}/cancel")
+def cancel(order_id: UUID, user: User, request: Request):
+    rate_limit(request, user["id"])
+    with engine.begin() as db:
+        status, body = orders.cancel(db, user["id"], order_id)
+    return JSONResponse(dict(sorted(body.items())), status_code=status)
+
+
+@app.get("/orders")
+def history(user: User):
+    with engine.connect() as db:
+        return [dict(r) for r in orders.history(db, user["id"])]
+
+
+@app.post("/webhooks/payment", status_code=204)
+async def callback(request: Request, x_signature: Annotated[str, Header()] = ""):
+    raw = await request.body()
+    if not hmac.compare_digest(signature(raw).encode(), x_signature.encode()):
+        raise HTTPException(401, "Invalid signature")
+    try:
+        event = ProviderEvent.model_validate_json(raw)
+    except ValidationError:
+        raise HTTPException(422, "Invalid provider event") from None
+    if not await run_in_threadpool(webhook, event):
+        raise HTTPException(404, "Payment intent not found")
+    return Response(status_code=204)
+
+
+@app.get("/admin/stats")
+def stats(_: Admin):
+    with engine.connect() as db:
+        totals = rows(db, """
+            SELECT kind AS status, count(*) AS count FROM notifications GROUP BY kind ORDER BY kind
+        """)
+        recent = rows(db, """
+            SELECT id, event_id, user_id, status, refund_due, created_at FROM orders
+            WHERE status <> 'PENDING_PAYMENT' ORDER BY created_at DESC LIMIT 50
+        """)
+        expiries = sql(db, """
+            SELECT count(*) FROM orders o JOIN notifications n ON n.order_id = o.id
+            WHERE n.kind = 'EXPIRED' AND o.cancelled_at IS NULL AND o.expires_at <= n.created_at
+        """).scalar_one()
+    return {"transitions": [dict(r) for r in totals], "hold_expiries": expiries,
+            "recent_orders": [dict(r) for r in recent]}
+
+
+@app.get("/metrics")
+def metrics(_: Admin):
+    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)

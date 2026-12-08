@@ -1,0 +1,41 @@
+services:
+  - type: web
+    name: frontrow-booking
+    runtime: docker
+    plan: starter
+    region: singapore
+    numInstances: 1
+    healthCheckPath: /health
+    dockerCommand: bash deploy/start-render.sh
+    disk:
+      name: mock-payments
+      mountPath: /data
+      sizeGB: 1
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: frontrow-cache
+          property: connectionString
+      - key: JWT_SECRET
+        generateValue: true
+      - key: WEBHOOK_SECRET
+        generateValue: true
+      - key: PROVIDER_TOKEN
+        generateValue: true
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: SEED_DEMO_ACCOUNT
+        value: "false"
+      - key: DEMO_PAYMENT_ENABLED
+        value: "true"
+      - key: DB_POOL_SIZE
+        value: "6"
+
+  - type: keyvalue
+    name: frontrow-cache
+    plan: free
+    region: singapore
+    ipAllowList: []
