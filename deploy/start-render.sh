@@ -11,7 +11,7 @@ port=${PORT:-10000}
 mock_port=${MOCK_PROVIDER_PORT:-3101}
 export PROVIDER_URL="http://127.0.0.1:${mock_port}"
 export CALLBACK_URL="http://127.0.0.1:${port}/webhooks/payment"
-export PROVIDER_DB=${PROVIDER_DB:-/data/provider.sqlite}
+export PROVIDER_USE_POSTGRES=${PROVIDER_USE_POSTGRES:-true}
 export SEED_DEMO_ACCOUNT=${SEED_DEMO_ACCOUNT:-false}
 
 alembic upgrade head

@@ -2,15 +2,11 @@ services:
   - type: web
     name: frontrow-booking
     runtime: docker
-    plan: starter
+    plan: free
     region: singapore
     numInstances: 1
     healthCheckPath: /health
     dockerCommand: bash deploy/start-render.sh
-    disk:
-      name: mock-payments
-      mountPath: /data
-      sizeGB: 1
     envVars:
       - key: DATABASE_URL
         sync: false
@@ -26,11 +22,15 @@ services:
       - key: PROVIDER_TOKEN
         generateValue: true
       - key: ADMIN_PASSWORD
-        sync: false
+        generateValue: true
       - key: SEED_DEMO_ACCOUNT
         value: "false"
       - key: DEMO_PAYMENT_ENABLED
         value: "true"
+      - key: PROVIDER_USE_POSTGRES
+        value: "true"
+      - key: PROVIDER_POLL_SECONDS
+        value: "1"
       - key: DB_POOL_SIZE
         value: "6"
 
