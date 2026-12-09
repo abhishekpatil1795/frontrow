@@ -4,6 +4,7 @@ import os
 from datetime import timedelta
 from uuid import uuid4
 
+from booking.catalog import MEALS
 from booking.db import engine, rows, sql
 
 HOLD_SECONDS = int(os.getenv("HOLD_SECONDS", "300"))
@@ -54,6 +55,10 @@ def hold(db, user_id, event_id, seats):
     if len(lock_seats(db, event_id, seats)) != len(seats):
         return 404, {"detail": "Seat not found"}
     now = database_time(db)
+    screening = sql(db, "SELECT starts_at FROM screenings WHERE event_id=:event", event=event_id
+                    ).scalar_one_or_none()
+    if screening and screening <= now:
+        return 409, {"detail": "This screening has already started."}
     held = sql(db, """
         SELECT count(*) FROM seats AS s JOIN orders AS o ON o.id = s.held_order_id
         WHERE o.user_id = :user AND s.expires_at > :now
@@ -63,6 +68,8 @@ def hold(db, user_id, event_id, seats):
 
     order_id = uuid4()
     expires = now + timedelta(seconds=HOLD_SECONDS)
+    if screening:
+        expires = min(expires, screening)
     sql(db, """
         INSERT INTO orders (id, user_id, event_id, created_at, expires_at)
         VALUES (:order, :user, :event, :now, :expires)
@@ -87,16 +94,27 @@ class SeatConflict(Exception):
     pass
 
 
-def checkout(db, user_id, order_id):
+def checkout(db, user_id, order_id, meal, payment_kind):
     order = lock_order(db, order_id)
     if not order or order["user_id"] != user_id:
         return 404, {"detail": "Order not found"}
     seats = order_seats(db, order)
     lock_seats(db, order["event_id"], seats)
     now = database_time(db)
+    if order["checkout_started_at"] and order["meal"] != meal:
+        return 409, {"detail": "This order has already started checkout with a different meal."}
+    ticket = sql(db, "SELECT ticket_paise FROM screenings WHERE event_id=:event", event=order["event_id"]
+                 ).scalar_one_or_none()
+    if payment_kind == "stripe" and ticket is None:
+        return 409, {"detail": "This event is unavailable for hosted checkout."}
+    total = (ticket or 0) * len(seats) + MEALS[meal]
+    payment_kind = order["payment_kind"] if order["checkout_started_at"] else payment_kind
     started = sql(db, """
         UPDATE orders SET checkout_started_at = COALESCE(checkout_started_at, :now),
-                          next_reconcile_at = COALESCE(next_reconcile_at, :now)
+                          next_reconcile_at = COALESCE(next_reconcile_at, :now),
+                          meal = CASE WHEN checkout_started_at IS NULL THEN :meal ELSE meal END,
+                          total_paise = CASE WHEN checkout_started_at IS NULL THEN :total ELSE total_paise END,
+                          payment_kind = CASE WHEN checkout_started_at IS NULL THEN :kind ELSE payment_kind END
         WHERE id = :id AND status = 'PENDING_PAYMENT' AND expires_at > :now
           AND NOT EXISTS (
             SELECT 1 FROM order_seats AS os
@@ -104,10 +122,11 @@ def checkout(db, user_id, order_id):
             WHERE os.order_id = :id AND
                 (s.held_order_id IS DISTINCT FROM :id OR s.expires_at <= :now)
           )
-    """, id=order_id, now=now)
+    """, id=order_id, now=now, meal=meal, total=total, kind=payment_kind)
     if not started.rowcount:
         return 409, {"detail": "Order has no active hold"}
-    return 202, {"order_id": str(order_id), "status": "PENDING_PAYMENT"}
+    return 202, {"order_id": str(order_id), "status": "PENDING_PAYMENT", "payment_kind": payment_kind,
+                 "total_paise": order["total_paise"] if order["checkout_started_at"] else total}
 
 
 def idempotent(user, operation, key, payload, action):
@@ -158,10 +177,10 @@ def cancel(db, user_id, order_id):
 
 def history(db, user_id):
     return rows(db, """
-        SELECT o.id, o.event_id, o.created_at, o.expires_at,
+        SELECT o.id, o.event_id, o.created_at, o.expires_at, o.meal, o.total_paise, o.checkout_started_at, o.refund_due, e.name AS title,
             CASE WHEN o.status = 'PENDING_PAYMENT' AND o.expires_at <= clock_timestamp()
                 THEN 'EXPIRED' ELSE o.status END AS status,
             array_agg(os.seat_id ORDER BY os.seat_id) AS seat_ids
-        FROM orders o JOIN order_seats os ON os.order_id = o.id
-        WHERE o.user_id = :user GROUP BY o.id ORDER BY o.created_at DESC
+        FROM orders o JOIN order_seats os ON os.order_id = o.id JOIN events e ON e.id = o.event_id
+        WHERE o.user_id = :user GROUP BY o.id, e.name ORDER BY o.created_at DESC
     """, user=user_id)

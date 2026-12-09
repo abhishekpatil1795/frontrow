@@ -14,10 +14,10 @@ and stores its payment records and callback queue in a dedicated Neon schema.
    `DATABASE_URL` when prompted. The Blueprint generates the admin password
    and signing secrets.
 3. After deployment, use the HTTPS URL Render assigns to the web service.
-   The homepage is public. Visitors can browse the seat map without an account
-   and create an application account to book. The seeded admin signs in with
-   username `admin` and the initial `ADMIN_PASSWORD` in the service's environment. The local demo
-   account is disabled in the Blueprint.
+   The homepage opens on Frontrow’s sign-in screen. **Try demo sign-in** lets
+   visitors verify a temporary demo identity. The seeded admin can use **I
+   already use a password** with username `admin` and the initial
+   `ADMIN_PASSWORD` in the service environment.
 4. To use your domain, add it under the Render web service's **Custom Domains**
    settings and apply the DNS records Render gives you. Verify the domain over
    HTTPS, then share that URL.
@@ -29,6 +29,21 @@ eligibility still uses PostgreSQL deadlines on every request, and the provider's
 payment and callback state survives instance restarts. The app applies Alembic
 migrations before starting its processes.
 
-The site offers a mock checkout with no real charges. To restrict payment
-controls to the provider interface, set `DEMO_PAYMENT_ENABLED=false`. On the
-Blueprint, the provider's HTTP API is reachable only from the web container.
+## Optional live integrations
+
+Set these secrets in the web service environment. `PUBLIC_SITE_URL` can provide
+the canonical HTTPS origin for a custom domain. The default origin on Render
+comes from `RENDER_EXTERNAL_URL`.
+
+| Method | Environment variables | Provider setup |
+| --- | --- | --- |
+| Email OTP | `RESEND_API_KEY`, `OTP_EMAIL_FROM` | Verify the sender domain in Resend. |
+| SMS OTP | `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_FROM` | Configure an SMS-capable sender for the destinations you support. |
+| Google | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | Add the deployed origin plus `/auth/wizard/google/callback` as an authorized redirect URI. The Google account's verified identity completes sign-in. |
+| Stripe Checkout | `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET` | Register `/webhooks/stripe` for `checkout.session.completed`, `checkout.session.async_payment_succeeded`, `checkout.session.async_payment_failed` and `checkout.session.expired`. Verify with a Stripe test-mode account before enabling live payments. |
+
+Without these credentials, the walkthrough uses a clearly labeled demo code and
+a simulated payment. Set `DEMO_LOGIN_ENABLED=false` after enabling at least one
+real sign-in method if visitors should use verified contacts only. Set
+`DEMO_PAYMENT_ENABLED=false` to disable browser-driven mock charges. The mock
+provider control API remains reachable only from the Render web container.

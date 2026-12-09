@@ -2,6 +2,7 @@ import logging
 import os
 import time
 
+from booking import stripe_checkout
 from booking.db import engine, rows, sql
 from booking.orders import database_time, lock_order, lock_seats, order_seats
 from booking.payment import acknowledge_refund, expire_locked, provider, resolve
@@ -32,7 +33,7 @@ def claim_reconciliation():
                 ORDER BY next_reconcile_at, id LIMIT 10 FOR NO KEY UPDATE SKIP LOCKED
             )
             UPDATE orders o SET next_reconcile_at = clock_timestamp() + interval '5 seconds'
-            FROM due WHERE o.id = due.id RETURNING o.id, o.refund_due
+            FROM due WHERE o.id = due.id RETURNING o.id, o.refund_due, o.payment_kind, o.gateway_session
         """)
 
 
@@ -74,7 +75,10 @@ def main():
                     break
             notify_pending()
             for row in claim_reconciliation():
-                reconcile(row["id"], row["refund_due"])
+                if row["payment_kind"] == "stripe":
+                    stripe_checkout.reconcile(row)
+                else:
+                    reconcile(row["id"], row["refund_due"])
         except Exception:
             log.exception("Job iteration failed")
         time.sleep(float(os.getenv("JOB_INTERVAL", "0.5")))

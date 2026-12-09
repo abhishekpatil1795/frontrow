@@ -1,0 +1,92 @@
+from fastapi import APIRouter
+
+from booking.db import engine, rows, sql
+
+router = APIRouter()
+MEALS = {"none": 0, "popcorn": 14900, "combo": 24900}
+VENUES = [
+    ("mumbai-bandra", "Mumbai", "Meridian Cinema", "Bandra"),
+    ("mumbai-lower", "Mumbai", "The Assembly", "Lower Parel"),
+    ("bengaluru-indira", "Bengaluru", "Meridian Cinema", "Indiranagar"),
+    ("bengaluru-kora", "Bengaluru", "The Assembly", "Koramangala"),
+    ("delhi-saket", "New Delhi", "Meridian Cinema", "Saket"),
+    ("delhi-connaught", "New Delhi", "The Assembly", "Connaught Place"),
+]
+TITLES = [
+    ("orbit", "Beyond Orbit", "MOVIE", "Science fiction", 124,
+     "A pilot follows a signal beyond the edge of the solar system."),
+    ("after-hours", "After Hours", "MOVIE", "Neo-noir", 108,
+     "One night in the city, and a case that should have stayed closed."),
+    ("dunes", "The Last Dune", "MOVIE", "Adventure", 116,
+     "Two rivals cross a desert with one working compass between them."),
+    ("midnight", "Midnight Sessions", "LIVE", "Live music", 90,
+     "An intimate set of original jazz and soul under low lights."),
+]
+
+
+def ensure_schedule():
+    with engine.begin() as db:
+        day = sql(db, "SELECT (now() AT TIME ZONE 'Asia/Kolkata')::date").scalar_one()
+        params = {"day": day}
+        marker = "SELECT EXISTS (SELECT 1 FROM screenings WHERE starts_at >= ((CAST(:day AS date) + 6)::timestamp AT TIME ZONE 'Asia/Kolkata'))"
+        if sql(db, marker, **params).scalar_one():
+            return
+        sql(db, "SELECT pg_advisory_xact_lock(238102026)")
+        if sql(db, marker, **params).scalar_one():
+            return
+        for key, city, name, district in VENUES:
+            sql(db, "INSERT INTO venues VALUES (:key,:city,:name,:district) ON CONFLICT DO NOTHING",
+                key=key, city=city, name=name, district=district)
+        for key, name, kind, genre, duration, description in TITLES:
+            sql(db, "INSERT INTO show_titles VALUES (:key,:name,:kind,:genre,:duration,:description) ON CONFLICT DO NOTHING",
+                key=key, name=name, kind=kind, genre=genre, duration=duration, description=description)
+        sql(db, """
+            WITH candidates AS MATERIALIZED (
+                SELECT nextval(pg_get_serial_sequence('events','id')) AS event_id,
+                       v.id AS venue_id, t.id AS title_id, t.name,
+                       s.starts_at, f.format,
+                       CASE f.format WHEN 'LIVE' THEN 49900 WHEN '3D' THEN 34900 ELSE 24900 END AS ticket
+                FROM venues v CROSS JOIN show_titles t
+                CROSS JOIN generate_series(0, 6) d(day_offset)
+                JOIN (VALUES ('MOVIE', '2D', '14:30'::time), ('MOVIE', '2D', '18:00'::time),
+                             ('MOVIE', '3D', '18:00'::time), ('LIVE', 'LIVE', '20:30'::time))
+                     f(kind, format, slot) ON f.kind = t.kind
+                CROSS JOIN LATERAL (
+                    SELECT ((CAST(:day AS date) + d.day_offset) + f.slot)
+                           AT TIME ZONE 'Asia/Kolkata' AS starts_at
+                ) s
+                WHERE (f.format <> '3D' OR t.id IN ('orbit', 'dunes'))
+                  AND ((t.kind = 'LIVE') = (v.name = 'The Assembly'))
+                  AND NOT EXISTS (
+                    SELECT 1 FROM screenings sc WHERE sc.venue_id = v.id AND sc.title_id = t.id
+                    AND sc.starts_at = s.starts_at AND sc.format = f.format
+                  )
+            ), new_events AS (
+                INSERT INTO events (id, name) OVERRIDING SYSTEM VALUE
+                SELECT event_id, name FROM candidates RETURNING id
+            ), new_screenings AS (
+                INSERT INTO screenings (event_id, venue_id, title_id, starts_at, format, ticket_paise)
+                SELECT c.event_id, c.venue_id, c.title_id, c.starts_at, c.format, c.ticket
+                FROM candidates c JOIN new_events e ON e.id = c.event_id RETURNING event_id
+            )
+            INSERT INTO seats (event_id, id)
+            SELECT event_id, generate_series(1,48) FROM new_screenings
+        """, **params)
+
+
+@router.get("/catalog")
+def catalog():
+    ensure_schedule()
+    with engine.connect() as db:
+        return {
+            "venues": [dict(x) for x in rows(db, "SELECT * FROM venues ORDER BY city, name")],
+            "titles": [dict(x) for x in rows(db, "SELECT * FROM show_titles ORDER BY kind DESC, name")],
+            "screenings": [dict(x) for x in rows(db, """
+                SELECT event_id, venue_id, title_id, ticket_paise, format,
+                       to_char(starts_at AT TIME ZONE 'Asia/Kolkata','YYYY-MM-DD') AS date,
+                       to_char(starts_at AT TIME ZONE 'Asia/Kolkata','HH24:MI') AS time
+                FROM screenings WHERE starts_at > statement_timestamp()
+                ORDER BY starts_at, format, event_id
+            """)],
+            "meals": MEALS,
+        }

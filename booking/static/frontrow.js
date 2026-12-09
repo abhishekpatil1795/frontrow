@@ -1,387 +1,622 @@
-const get = id => document.getElementById(id);
-const grid = get("grid");
-const eventPicker = get("event");
-const primary = get("primary-action");
-const selected = new Map();
-const events = new Map();
-const checkoutKeys = new Map();
-let session = readSession();
-let active = null;
-let holdRequest = null;
+const el = id => document.getElementById(id);
+const stages = ["City", "Show", "Venue", "Date", "Time", "Format", "Seats", "Snacks", "Payment"];
+const fields = ["city", "title", "venue", "date", "time", "format"];
+const meals = [
+  {id: "none", title: "No snacks", detail: "Just the tickets"},
+  {id: "popcorn", title: "Popcorn", detail: "One regular salted popcorn"},
+  {id: "combo", title: "Meal combo", detail: "Nachos with cheese and a soft drink"},
+];
+const currency = new Intl.NumberFormat("en-IN", {style: "currency", currency: "INR", maximumFractionDigits: 2});
+const formatDate = new Intl.DateTimeFormat("en-IN", {weekday: "short", day: "numeric", month: "short", timeZone: "Asia/Kolkata"});
+const orderNames = {PENDING_PAYMENT: "Payment pending", CONFIRMED: "Confirmed", EXPIRED: "Expired",
+  FAILED: "Payment failed", REFUNDED: "Refunded"};
+
+let token = sessionStorage.getItem("frontrow-token");
+let methods;
+let configuration;
+let data;
+let method = "email";
+let challenge;
 let busy = false;
-let registering = false;
-let resumeHold = false;
-let refreshing = false;
-let demoPayment = false;
+let loadingGrid = false;
+let renderGeneration = 0;
+let holdRequest;
+let selected = new Map();
+let state = readJourney();
+let returnedOrder = new URLSearchParams(location.search).get("payment");
+const authReturn = new URLSearchParams(location.search).get("auth");
+let receipts = new Map();
 
-function readSession() {
-  try {
-    const saved = JSON.parse(sessionStorage.getItem("frontrow-session"));
-    if (!saved) return null;
-    const payload = saved.token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/");
-    const claims = JSON.parse(atob(payload));
-    return claims.exp * 1000 > Date.now() ? {...saved, admin: claims.admin} : null;
-  } catch {
-    return null;
-  }
+function readJourney() {
+  try { return JSON.parse(sessionStorage.getItem("frontrow-journey")) || {step: 0}; }
+  catch { return {step: 0}; }
 }
 
-function notice(text, error = false, target = "notice") {
-  get(target).textContent = text;
-  get(target).classList.toggle("error", error);
+function save() {
+  sessionStorage.setItem("frontrow-journey", JSON.stringify(state));
 }
 
-async function api(path, options = {}) {
-  const headers = new Headers(options.headers);
-  if (session && !path.startsWith("/auth/")) headers.set("Authorization", "Bearer " + session.token);
-  if (options.body) headers.set("Content-Type", "application/json");
-  const response = await fetch(path, {...options, headers});
-  const type = response.headers.get("Content-Type") || "";
-  const body = type.includes("application/json") ? await response.json() : await response.text();
+function escape(value) {
+  return String(value ?? "").replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+}
+
+function rupees(paise) { return currency.format(paise / 100); }
+function dateLabel(day) { return formatDate.format(new Date(day + "T00:00:00+05:30")); }
+function timeLabel(time) {
+  const [hour, minute] = time.split(":").map(Number);
+  return (hour % 12 || 12) + ":" + String(minute).padStart(2, "0") + (hour < 12 ? " am" : " pm");
+}
+function seatLabel(id) { return String.fromCharCode(65 + Math.floor((id - 1) / 8)) + ((id - 1) % 8 + 1); }
+
+function notice(message = "", error = false) {
+  el("notice").textContent = message;
+  el("notice").classList.toggle("error", error);
+}
+
+function authNotice(message = "") {
+  const element = el("identity-error");
+  if (element) element.textContent = message;
+}
+
+async function api(path, {method = "GET", body, key} = {}) {
+  const headers = new Headers();
+  if (token) headers.set("Authorization", "Bearer " + token);
+  if (key) headers.set("Idempotency-Key", key);
+  if (body !== undefined) headers.set("Content-Type", "application/json");
+  const response = await fetch(path, {method, headers, body: body === undefined ? undefined : JSON.stringify(body)});
+  const value = (response.headers.get("content-type") || "").includes("application/json")
+    ? await response.json() : await response.text();
   if (!response.ok) {
-    if (response.status === 401 && !path.startsWith("/auth/")) setSession(null);
-    const error = new Error(typeof body?.detail === "string" ? body.detail :
-      (response.status === 422 ? "Check the information you entered and try again." : "Request failed. Try again."));
+    if (response.status === 401 && !path.startsWith("/auth/")) {
+      setToken(null);
+      authNotice("Your session expired. Sign in again.");
+    }
+    const error = new Error(typeof value?.detail === "string" ? value.detail :
+      response.status === 422 ? "Check the information entered and try again." : "This request could not be completed. Try again.");
     error.status = response.status;
     throw error;
   }
-  return body;
+  return value;
 }
 
-function post(path, {key, body} = {}) {
-  return api(path, {
-    method: "POST", headers: key ? {"Idempotency-Key": key} : {},
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
-}
-
-function setSession(value) {
-  session = value;
-  if (!value) {
-    sessionStorage.removeItem("frontrow-session");
-    active = null;
-    holdRequest = null;
-    checkoutKeys.clear();
-  }
-  get("account-trigger").hidden = Boolean(session);
-  get("signout").hidden = !session;
-  get("admin-trigger").hidden = !session?.admin;
-  renderSummary();
-}
-
-function seatLabel(id) {
-  const row = Math.floor((id - 1) / 8);
-  return (row < 26 ? String.fromCharCode(65 + row) : String(row + 1)) + ((id - 1) % 8 + 1);
-}
-
-function clock() {
-  const display = get("hold-clock");
-  display.hidden = !active || active.submitted;
-  if (display.hidden) return;
-  const seconds = Math.max(0, Math.ceil((Date.parse(active.expires_at) - Date.now()) / 1000));
-  display.textContent = seconds ? "Hold expires in " + Math.floor(seconds / 60) + ":" +
-    String(seconds % 60).padStart(2, "0") : "Your hold has expired.";
-  get("cancel-hold").disabled = !seconds || busy;
-  primary.disabled = !seconds || busy;
-  if (!seconds && !busy) {
-    active = null;
-    notice("Your hold expired. Select seats to try again.");
-    renderSummary();
-    void refreshMap();
-  }
-}
-
-function renderSummary() {
-  const labels = active?.labels || [...selected.values()];
-  const list = get("selected-seats");
-  list.replaceChildren();
-  if (labels.length === 0) {
-    const empty = document.createElement("div");
-    empty.className = "empty-selection";
-    empty.textContent = "Your selected seats will appear here.";
-    list.append(empty);
-  }
-  for (const label of labels) {
-    const chip = document.createElement("span");
-    chip.className = "seat-chip";
-    chip.textContent = label;
-    list.append(chip);
-  }
-  get("seat-count").textContent = labels.length;
-  get("summary-caption").textContent = active?.submitted ? "Waiting for payment confirmation." :
-    active ? "These seats are on hold for you." : "Select one or more seats to begin.";
-  primary.textContent = active?.submitted ? "Check booking status" :
-    active ? (demoPayment ? "Confirm demo booking" : "Continue to checkout") : "Hold seats";
-  primary.disabled = busy || (!active && !labels.length);
-  get("cancel-hold").hidden = !active || active.submitted;
-  clock();
-}
-
-function updateMap() {
-  const buttons = [...grid.querySelectorAll(".seat")];
-  const available = buttons.filter(button => !button.disabled);
-  const valid = new Set(available.map(button => Number(button.dataset.seat)));
-  if (!holdRequest) {
-    for (const id of selected.keys()) if (!valid.has(id)) selected.delete(id);
-  }
-  for (const button of available) {
-    button.setAttribute("aria-pressed", String(selected.has(Number(button.dataset.seat))));
-  }
-  const wording = available.length ? available.length + (available.length === 1 ? " seat available" : " seats available") :
-    (buttons.length ? "No seats currently available" : "No seats listed for this event");
-  if (get("availability").textContent !== wording) get("availability").textContent = wording;
-  renderSummary();
-}
-
-async function refreshMap() {
-  if (!eventPicker.value || refreshing || document.hidden) return;
-  refreshing = true;
-  const eventId = eventPicker.value;
-  const focused = document.activeElement?.dataset.seat;
+function jwt() {
   try {
-    await htmx.ajax("GET", "/events/" + eventId + "/seats", {target: grid, swap: "innerHTML"});
-    if (eventId !== eventPicker.value) {
-      refreshing = false;
-      return await refreshMap();
-    }
-    if (focused && document.activeElement === document.body) {
-      grid.querySelector('[data-seat="' + focused + '"]:enabled')?.focus({preventScroll: true});
-    }
-    updateMap();
-  } catch {
-    get("availability").textContent = "Seat availability could not refresh.";
-  } finally {
-    refreshing = false;
-  }
+    const payload = token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/");
+    const claims = JSON.parse(atob(payload));
+    return claims.exp * 1000 > Date.now() ? claims : null;
+  } catch { return null; }
 }
 
-grid.addEventListener("click", event => {
-  const button = event.target.closest(".seat");
-  if (!button || busy || active) return;
-  holdRequest = null;
-  const id = Number(button.dataset.seat);
-  if (selected.has(id)) selected.delete(id);
-  else selected.set(id, button.dataset.label);
-  button.setAttribute("aria-pressed", String(selected.has(id)));
-  notice("");
-  renderSummary();
-});
-
-function openAccount(resume = false) {
-  resumeHold = resume;
-  registering = false;
-  updateAuthMode();
-  get("account-dialog").showModal();
+function accountDisplay() {
+  const account = jwt();
+  el("orders-trigger").hidden = !account;
+  el("admin-trigger").hidden = !account?.admin;
+  el("signout").hidden = !account;
+  el("identity").hidden = Boolean(account);
+  el("journey").hidden = !account;
 }
 
-function updateAuthMode() {
-  const label = registering ? "Create account" : "Sign in";
-  get("account-title").textContent = label;
-  get("auth-submit").textContent = label;
-  get("auth-mode").textContent = registering ? "Already have an account? Sign in" : "Create an account";
-  get("account-form").elements.password.autocomplete = registering ? "new-password" : "current-password";
-  notice("", false, "auth-error");
-}
-
-async function placeHold() {
-  const path = "/events/" + eventPicker.value + "/holds";
-  const ids = [...selected.keys()].sort((a, b) => a - b);
-  const body = {seat_ids: ids};
-  holdRequest ??= {key: crypto.randomUUID(), body, path};
-  try {
-    const held = await post(holdRequest.path, holdRequest);
-    active = {...held, labels: held.seat_ids.map(id => selected.get(id) || seatLabel(id)), submitted: false};
+function setToken(next) {
+  token = next;
+  if (token) sessionStorage.setItem("frontrow-token", token);
+  else {
+    sessionStorage.removeItem("frontrow-token");
+    sessionStorage.removeItem("frontrow-journey");
+    state = {step: 0};
     holdRequest = null;
     selected.clear();
-    notice("");
-  } catch (error) {
-    if (error.status && error.status < 500 && error.status !== 429) holdRequest = null;
-    throw error;
+    receipts.clear();
+    challenge = null;
+    el("orders-dialog").close();
+    el("admin-dialog").close();
   }
+  accountDisplay();
+  if (!token) renderSignIn();
 }
 
-async function pollBooking(id) {
-  for (let attempt = 0; attempt < 12; attempt += 1) {
-    const row = (await api("/orders")).find(order => order.id === id);
-    if (active?.order_id !== id) return;
-    if (row && row.status !== "PENDING_PAYMENT" && row.status !== "EXPIRED") {
-      active = null;
-      notice(row.status === "CONFIRMED" ? "Booking confirmed. Find it in My bookings." :
-        "Booking status: " + row.status.toLowerCase() + ".", row.status !== "CONFIRMED");
-      return;
-    }
-    await new Promise(resolve => setTimeout(resolve, 400));
+function renderSignIn() {
+  const panel = el("identity-form");
+  if (!methods) {
+    panel.innerHTML = '<h2>Sign in or create an account</h2><p>Checking sign-in options…</p>';
+    return;
   }
-  if (active?.order_id === id) notice("Payment is processing. Check again or open My bookings.");
+  if (challenge) {
+    const intro = challenge.demo_code ? "Enter the practice code below." :
+      "Enter the six-digit code sent to " + escape(challenge.destination) + ".";
+    panel.innerHTML = `<h2>Verify your account</h2><p>${intro}</p>
+      ${challenge.demo_code ? '<p class="demo-code">Demo code <strong>' + escape(challenge.demo_code) + '</strong></p>' : ""}
+      <form id="verify-form"><label>Verification code<input name="code" inputmode="numeric"
+        autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required></label>
+      <button type="submit" class="primary">Verify and continue</button></form>
+      <button type="button" class="quiet" id="change-method">Use a different sign-in method</button>
+      <p id="identity-error" class="identity-error" role="alert"></p>`;
+    el("change-method").onclick = () => { challenge = null; renderSignIn(); };
+    formSubmit("verify-form", async values => {
+      const result = await api("/auth/wizard/verify", {method: "POST", body: {challenge_id: challenge.challenge_id, code: values.code}});
+      await signedIn(result.access_token);
+    });
+    return;
+  }
+  if (method === "password") {
+    panel.innerHTML = `<h2>Password sign-in</h2><p>For existing Frontrow accounts and administrators.</p>
+      <form id="password-form"><label>Username<input name="username" autocomplete="username" required></label>
+      <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
+      <button class="primary" type="submit">Sign in</button></form>
+      <button type="button" class="quiet" id="change-method">Back to verification options</button>
+      <p id="identity-error" class="identity-error" role="alert"></p>`;
+    el("change-method").onclick = () => { method = "email"; renderSignIn(); };
+    formSubmit("password-form", async values => {
+      const result = await api("/auth/login", {method: "POST", body: values});
+      await signedIn(result.access_token);
+    });
+    return;
+  }
+  const input = method === "email"
+    ? '<label>Email address<input name="identifier" type="email" autocomplete="email" placeholder="you@example.com" required></label>'
+    : '<label>Mobile number<input name="identifier" type="tel" autocomplete="tel" placeholder="+91 98765 43210" required></label>';
+  panel.innerHTML = `<h2>Sign in or create an account</h2><p>Verify your contact details to start booking.</p>
+    <div class="sign-tabs" aria-label="Sign-in method">
+      <button id="email-choice" class="subtle" type="button" aria-pressed="${method === "email"}">Email</button>
+      <button id="mobile-choice" class="subtle" type="button" aria-pressed="${method === "mobile"}">Mobile</button>
+    </div>
+    ${methods[method] ? `<form id="contact-form">${input}<button class="primary" type="submit">Send verification code</button></form>`
+      : '<p class="demo-code">' + (method === "email" ? "Email" : "SMS") + ' verification is currently unavailable.</p>'}
+    <div class="secondary-login">
+      <button id="google-choice" class="subtle" type="button">Continue with Google${methods.google ? "" : " · unavailable"}</button>
+      ${methods.demo ? '<button id="demo-choice" type="button" class="primary">Try demo sign-in</button>' : ""}
+      <button id="password-choice" class="quiet" type="button">I already use a password</button>
+    </div><p id="identity-error" class="identity-error" role="alert"></p>`;
+  for (const value of ["email", "mobile", "password"]) {
+    el(value + "-choice").onclick = () => { method = value; renderSignIn(); };
+  }
+  el("google-choice").disabled = !methods.google;
+  el("google-choice").onclick = () => location.assign("/auth/wizard/google/start");
+  if (methods[method]) formSubmit("contact-form", values => sendCode(method, values.identifier));
+  if (methods.demo) el("demo-choice").onclick = event => authAction(event.currentTarget, () => sendCode("demo", ""));
 }
 
-async function submitPayment() {
-  const id = active.order_id;
-  if (!checkoutKeys.has(id)) checkoutKeys.set(id, crypto.randomUUID());
-  await post("/orders/" + id + "/checkout", {key: checkoutKeys.get(id)});
-  if (demoPayment) await post("/orders/" + id + "/demo-payment");
-  active.submitted = true;
-  notice(demoPayment ? "Confirming your booking…" : "Payment is awaiting the provider. Order " + id);
-  renderSummary();
-  if (demoPayment) await pollBooking(id);
+async function authAction(button, action) {
+  button.disabled = true;
+  authNotice();
+  try { await action(); }
+  catch (error) { authNotice(error.message); }
+  finally { button.disabled = false; }
 }
 
-async function run(action) {
-  if (busy) return;
-  busy = true;
-  renderSummary();
-  try {
-    await action();
-  } catch (error) {
-    notice(error.message, true);
-  } finally {
-    busy = false;
-    renderSummary();
-    void refreshMap();
-  }
+function formSubmit(id, action) {
+  el(id).onsubmit = event => {
+    event.preventDefault();
+    const values = Object.fromEntries(new FormData(event.currentTarget));
+    void authAction(event.currentTarget.querySelector("button[type=submit]"), () => action(values));
+  };
 }
 
-primary.onclick = () => {
-  if (!session) return openAccount(true);
-  if (!active) return run(placeHold);
-  return run(active.submitted ? () => pollBooking(active.order_id) : submitPayment);
-};
-get("cancel-hold").onclick = () => run(async () => {
-  await post("/orders/" + active.order_id + "/cancel");
-  active = null;
-  notice("Your hold was released.");
-});
-get("account-trigger").onclick = () => openAccount();
-get("auth-mode").onclick = () => {
-  registering = !registering;
-  updateAuthMode();
-};
-get("account-form").onsubmit = async event => {
-  event.preventDefault();
-  get("auth-submit").disabled = true;
-  try {
-    const body = Object.fromEntries(new FormData(event.currentTarget));
-    const result = await post(registering ? "/auth/register" : "/auth/login", {body});
-    sessionStorage.setItem("frontrow-session", JSON.stringify({token: result.access_token}));
-    setSession(readSession());
-    event.target.reset();
-    get("account-dialog").close();
-    if (resumeHold && selected.size) await run(placeHold);
-  } catch (error) {
-    notice(error.message, true, "auth-error");
-  } finally {
-    get("auth-submit").disabled = false;
-  }
-};
-get("signout").onclick = () => {
-  setSession(null);
-  notice("Signed out.");
-};
-
-async function refreshOrders() {
-  try {
-    const orders = await api("/orders");
-    const list = get("order-list");
-    list.replaceChildren();
-    for (const order of orders) {
-      const card = document.createElement("div");
-      card.className = "order";
-      const top = document.createElement("div");
-      top.className = "order-top";
-      const title = document.createElement("strong");
-      title.textContent = events.get(order.event_id) || "Event " + order.event_id;
-      const state = document.createElement("span");
-      state.className = "order-state";
-      state.dataset.status = order.status;
-      state.textContent = {PENDING_PAYMENT: "Pending payment", CONFIRMED: "Confirmed", EXPIRED: "Expired",
-        FAILED: "Failed", REFUNDED: "Refunded"}[order.status] || order.status;
-      const details = document.createElement("small");
-      details.textContent = "Seats " + order.seat_ids.map(seatLabel).join(", ");
-      top.append(title, state);
-      card.append(top, details);
-      if (order.status === "PENDING_PAYMENT") {
-        const resume = document.createElement("button");
-        resume.type = "button";
-        resume.className = "subtle";
-        resume.textContent = "Resume booking";
-        resume.onclick = () => {
-          active = {...order, order_id: order.id, labels: order.seat_ids.map(seatLabel), submitted: false};
-          eventPicker.value = String(order.event_id);
-          get("event-title").textContent = events.get(order.event_id) || "Choose a show";
-          selected.clear();
-          holdRequest = null;
-          get("orders-dialog").close();
-          renderSummary();
-          void refreshMap();
-          primary.focus();
-        };
-        card.append(resume);
-      }
-      list.append(card);
-    }
-    if (!orders.length) {
-      const empty = document.createElement("p");
-      empty.textContent = "You don’t have any bookings yet.";
-      list.append(empty);
-    }
-    notice("", false, "orders-error");
-  } catch (error) {
-    notice(error.message, true, "orders-error");
-  }
+async function sendCode(channel, identifier) {
+  challenge = await api("/auth/wizard/challenge", {method: "POST", body: {method: channel, identifier}});
+  renderSignIn();
+  el("verify-form").elements.code.focus();
 }
 
-get("orders-trigger").onclick = () => {
-  if (!session) return openAccount();
-  get("orders-dialog").showModal();
-  return refreshOrders();
-};
-get("refresh-orders").onclick = refreshOrders;
-get("admin-trigger").onclick = () => {
-  get("admin-dialog").showModal();
-  get("admin-stats").click();
-};
-async function adminOutput(path) {
-  try {
-    const data = await api(path);
-    get("admin-output").textContent = typeof data === "string" ?
-      data.split("\n").filter(line => line.startsWith("booking_http_duration_seconds")).join("\n") :
-      JSON.stringify(data, null, 2);
-  } catch (error) {
-    get("admin-output").textContent = error.message;
-  }
+async function signedIn(next) {
+  setToken(next);
+  await loadCatalog();
 }
-get("admin-stats").onclick = () => adminOutput("/admin/stats");
-get("admin-metrics").onclick = () => adminOutput("/metrics");
-document.querySelectorAll("[data-close]").forEach(button => {
-  button.onclick = () => button.closest("dialog").close();
-});
-eventPicker.onchange = () => {
-  get("event-title").textContent = events.get(Number(eventPicker.value)) || "Choose a show";
+
+function matching(upTo) {
+  const venues = new Set(data.venues.filter(v => v.city === state.city).map(v => v.id));
+  return data.screenings.filter(show => venues.has(show.venue_id) &&
+    (upTo < 2 || show.title_id === state.title) &&
+    (upTo < 3 || show.venue_id === state.venue) &&
+    (upTo < 4 || show.date === state.date) &&
+    (upTo < 5 || show.time === state.time) &&
+    (upTo < 6 || show.format === state.format));
+}
+
+function showContext() {
+  const screening = matching(6)[0];
+  if (!screening) return null;
+  return {
+    screening,
+    title: data.titles.find(t => t.id === state.title),
+    venue: data.venues.find(v => v.id === state.venue),
+  };
+}
+
+function go(step) {
+  state.step = step;
+  save();
+  notice();
+  render();
+  window.scrollTo(0, 0);
+  el("step").querySelector("h1")?.focus({preventScroll: true});
+}
+
+function selectField(value) {
+  const index = state.step;
+  fields.slice(index + 1).forEach(key => delete state[key]);
+  state[fields[index]] = value;
   selected.clear();
   holdRequest = null;
-  grid.replaceChildren();
-  renderSummary();
-  void refreshMap();
+  go(index + 1);
+}
+
+function heading(title, description) {
+  return `<header class="step-heading"><h1 tabindex="-1">${escape(title)}</h1><p>${escape(description)}</p></header>`;
+}
+
+function options(title, description, choices) {
+  el("step").innerHTML = `<div class="card journey-card">${heading(title, description)}
+    <div class="choice-list">${choices.map(item => `<button type="button" class="choice" data-value="${escape(item.id)}">
+      <strong>${escape(item.title)}</strong><small>${escape(item.detail)}</small></button>`).join("")}
+    </div>${choices.length ? "" : "<p>No upcoming sessions match this selection. Go back to choose another option.</p>"}</div>`;
+  el("step").querySelectorAll("[data-value]").forEach(button => button.onclick = () => selectField(button.dataset.value));
+}
+
+let filmFilter = "all";
+function renderFilms() {
+  const ids = new Set(matching(1).map(s => s.title_id));
+  const cards = data.titles.filter(t => ids.has(t.id) && (filmFilter === "all" || t.kind === filmFilter));
+  el("step").innerHTML = `<div class="card journey-card">${heading("What are you watching?", state.city + " · Sample listings for the next seven days")}
+    <div class="filters" aria-label="Show category">${[["all","All"],["MOVIE","Movies"],["LIVE","Live shows"]]
+      .map(([id, label]) => `<button type="button" class="subtle" data-filter="${id}" aria-pressed="${filmFilter === id}">${label}</button>`).join("")}</div>
+    <div class="films">${cards.map(t => `<button type="button" class="film-card" data-value="${escape(t.id)}">
+      <img src="/static/${encodeURIComponent(t.id)}.webp" alt="" width="768" height="512">
+      <div><strong>${escape(t.name)}</strong><small>${escape(t.genre)} · ${t.duration_minutes} min</small>
+      <p>${escape(t.description)}</p></div></button>`).join("")}</div>
+    ${cards.length ? "" : "<p>No titles are listed in this category.</p>"}</div>`;
+  el("step").querySelectorAll("[data-filter]").forEach(button => button.onclick = () => { filmFilter = button.dataset.filter; renderFilms(); });
+  el("step").querySelectorAll("[data-value]").forEach(button => button.onclick = () => selectField(button.dataset.value));
+}
+
+function render() {
+  renderGeneration += 1;
+  if (!data) return;
+  const index = state.step;
+  el("back").hidden = index === 0 || index === 9;
+  el("back").disabled = busy;
+  el("progress").innerHTML = stages.map((label, i) =>
+    `<li ${Math.min(index, 8) === i ? 'aria-current="step"' : ""}>${i + 1}. ${label}</li>`).join("");
+  const cityList = [...new Set(data.venues.map(v => v.city))];
+  if (index === 0) return options("Choose your city", "Find screenings and live shows near you.",
+    cityList.map(id => ({id, title: id, detail: data.venues.filter(v => v.city === id).length + " venues"})));
+  if (index === 1) return renderFilms();
+  if (index === 2) {
+    const venues = new Set(matching(2).map(s => s.venue_id));
+    return options("Choose a venue", state.city, data.venues.filter(v => venues.has(v.id))
+      .map(v => ({id: v.id, title: v.name, detail: v.district})));
+  }
+  if (index === 3) return options("Choose a date", "Show times are listed in India Standard Time.",
+    [...new Set(matching(3).map(s => s.date))].map(id => ({id, title: dateLabel(id), detail: "Upcoming sessions"})));
+  if (index === 4) return options("Choose a time", dateLabel(state.date) + " · IST",
+    [...new Set(matching(4).map(s => s.time))].map(id => ({id, title: timeLabel(id), detail: "India Standard Time"})));
+  if (index === 5) return options("Choose a format", dateLabel(state.date) + " · " + timeLabel(state.time),
+    matching(5).map(s => ({id: s.format, title: s.format === "LIVE" ? "Live on stage" : s.format,
+      detail: rupees(s.ticket_paise) + " per seat"})));
+  if (index === 9) return renderReceipt();
+  if (index === 8) return renderPayment();
+  const context = showContext();
+  if (!context) {
+    el("step").innerHTML = `<div class="card journey-card">${heading("This session is no longer listed", "Go back to choose another date or time.")}</div>`;
+    return;
+  }
+  if (index === 6) return renderSeats(context);
+  return renderSnacks(context);
+}
+
+function showLine(context) {
+  return [context.title.name, context.venue.district, dateLabel(state.date), timeLabel(state.time), state.format].join(" · ");
+}
+
+function renderSeats(context) {
+  el("step").innerHTML = `${heading("Choose your seats", showLine(context))}
+    <div class="workspace seat-stage">
+      <section class="card theatre" aria-labelledby="seat-heading">
+        <h2 id="seat-heading">Seat map</h2><p id="availability" role="status">Loading availability…</p>
+        <div class="auditorium"><div class="stage"><span>${state.format === "LIVE" ? "STAGE" : "SCREEN"}</span></div>
+        <div id="grid" aria-label="Seats"></div></div>
+        <ul class="legend" aria-label="Seat states">
+          <li><i class="legend-available"></i>Available</li><li><i class="legend-selected"></i>Selected</li>
+          <li><i class="legend-held"></i>Held</li><li><i class="legend-booked"></i>Booked</li></ul>
+      </section>
+      <aside class="card summary" aria-labelledby="preview-heading">
+        <h2 id="preview-heading">View from your seat</h2>
+        <p>Choose a seat to see an illustrative view of the ${state.format === "LIVE" ? "stage" : "screen"}.</p>
+        <div class="preview-frame"><canvas id="seat-preview" aria-label="Illustrative 3D auditorium view"></canvas>
+          <span class="preview-caption" id="preview-label">Auditorium overview</span></div>
+        <div id="selected-seats" class="selected-list"></div>
+        <div class="receipt-row"><span>Ticket subtotal</span><strong id="seat-subtotal"></strong></div>
+        <button id="hold-seats" class="primary" type="button">Hold seats and continue</button>
+      </aside>
+    </div>`;
+  const move = seatView(el("seat-preview"));
+  el("grid").onclick = event => {
+    const seat = event.target.closest("[data-seat]");
+    if (!seat) return;
+    const id = Number(seat.dataset.seat);
+    const label = seat.dataset.label;
+    move(id);
+    el("seat-preview").setAttribute("aria-label", "Illustrative auditorium view from seat " + label);
+    el("preview-label").textContent = "Seat " + label;
+    if (busy || seat.dataset.state !== "AVAILABLE") return;
+    notice();
+    holdRequest = null;
+    if (selected.has(id)) selected.delete(id);
+    else if (selected.size < 6) selected.set(id, label);
+    else notice("You can hold up to six seats at a time.", true);
+    renderSelection(context);
+  };
+  el("hold-seats").onclick = () => act(async () => {
+    const ids = [...selected.keys()].sort((a, b) => a - b);
+    holdRequest ??= {key: crypto.randomUUID(), body: {seat_ids: ids}};
+    try {
+      const held = await api("/events/" + context.screening.event_id + "/holds", {method: "POST", ...holdRequest});
+      state.hold = {...held, event: context.screening.event_id, ticket: context.screening.ticket_paise,
+        title: context.title.name, description: showLine(context), checkoutKey: crypto.randomUUID()};
+      state.meal = "none";
+      holdRequest = null;
+      selected.clear();
+      go(7);
+    } catch (error) {
+      if (error.status && error.status < 500 && error.status !== 429) holdRequest = null;
+      throw error;
+    }
+  });
+  renderSelection(context);
+  void refreshSeats();
+}
+
+function renderSelection(context) {
+  const labels = [...selected.values()];
+  const grid = el("grid");
+  grid.querySelectorAll("[data-seat][data-state=AVAILABLE]").forEach(button =>
+    button.setAttribute("aria-pressed", String(selected.has(Number(button.dataset.seat)))));
+  el("selected-seats").innerHTML = labels.length ? labels.map(label => '<span class="seat-chip">' + escape(label) + '</span>').join("") :
+    '<div class="empty-selection">Select seats to add them here.</div>';
+  el("seat-subtotal").textContent = rupees(labels.length * context.screening.ticket_paise);
+  el("hold-seats").disabled = !labels.length || busy;
+}
+
+async function refreshSeats() {
+  const grid = el("grid");
+  if (!grid || document.hidden || loadingGrid || !token) return;
+  const generation = renderGeneration;
+  const context = showContext();
+  const focused = document.activeElement?.dataset.seat;
+  loadingGrid = true;
+  try {
+    await htmx.ajax("GET", "/events/" + context.screening.event_id + "/seats", {target: grid, swap: "innerHTML"});
+    if (generation !== renderGeneration) return;
+    const available = new Set([...grid.querySelectorAll("[data-state=AVAILABLE]")].map(b => Number(b.dataset.seat)));
+    if (!holdRequest) {
+      for (const id of selected.keys()) if (!available.has(id)) selected.delete(id);
+    }
+    el("availability").textContent = available.size + (available.size === 1 ? " seat available" : " seats available");
+    renderSelection(context);
+    if (focused && document.activeElement === document.body) grid.querySelector('[data-seat="' + focused + '"]')?.focus({preventScroll:true});
+  } catch {
+    if (generation === renderGeneration) el("availability").textContent = "Availability could not refresh.";
+  } finally { loadingGrid = false; }
+}
+
+function countdown() {
+  if (!state.hold) return;
+  const output = el("hold-clock");
+  if (!output) return;
+  const seconds = Math.max(0, Math.ceil((Date.parse(state.hold.expires_at) - Date.now()) / 1000));
+  output.textContent = seconds ? "Seats held for " + Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0")
+    : "Your seat hold expired.";
+  el("continue-payment")?.toggleAttribute("disabled", !seconds || busy);
+  el("pay")?.toggleAttribute("disabled", !seconds || busy || (!configuration.demo_payment_enabled && !configuration.stripe_enabled));
+}
+
+function holdSummary() {
+  return `<div class="receipt"><div class="receipt-row"><span class="receipt-label">Seats</span>
+    <strong>${state.hold.seat_ids.map(seatLabel).join(", ")}</strong></div>
+    <div class="receipt-row"><span>Tickets</span><strong>${rupees(state.hold.ticket * state.hold.seat_ids.length)}</strong></div>
+    <div class="receipt-row"><span>Snacks</span><strong>${rupees(data.meals[state.meal])}</strong></div>
+    <div class="receipt-row receipt-total"><strong>Total</strong><strong>${rupees(state.hold.ticket * state.hold.seat_ids.length + data.meals[state.meal])}</strong></div></div>`;
+}
+
+function renderSnacks(context) {
+  if (!state.hold) return go(6);
+  el("step").innerHTML = `<div class="card journey-card checkout">${heading("Add something to snack on", context.title.name)}
+    <p class="hold-clock" id="hold-clock"></p>
+    <div class="choice-list" role="group" aria-label="Snack options">${meals.map(meal =>
+      `<button type="button" class="choice" data-meal="${meal.id}" aria-pressed="${state.meal === meal.id}">
+      <strong>${meal.title}</strong><small>${meal.detail}</small><small>${meal.id === "none" ? "Free" : rupees(data.meals[meal.id])}</small></button>`).join("")}</div>
+    ${holdSummary()}<div class="actions-row">
+    <button type="button" id="continue-payment" class="primary">Continue to payment</button>
+    <button type="button" class="quiet" id="release">Release seats</button></div></div>`;
+  el("step").querySelectorAll("[data-meal]").forEach(button => button.onclick = () => {
+    state.meal = button.dataset.meal;
+    save();
+    renderSnacks(context);
+    el("step").querySelector('[data-meal="' + state.meal + '"]').focus();
+  });
+  el("continue-payment").onclick = () => go(8);
+  el("release").onclick = () => act(release);
+  countdown();
+}
+
+async function release() {
+  if (Date.parse(state.hold.expires_at) > Date.now()) {
+    await api("/orders/" + state.hold.order_id + "/cancel", {method: "POST"});
+  }
+  delete state.hold;
+  go(6);
+}
+
+function renderPayment() {
+  if (!state.hold) return go(6);
+  const stripe = (state.hold.paymentKind || (configuration.stripe_enabled ? "stripe" : "mock")) === "stripe";
+  el("step").innerHTML = `<div class="card journey-card checkout">${heading("Review and pay", state.hold.description)}
+    <p class="hold-clock" id="hold-clock"></p>${holdSummary()}
+    <p>${stripe ? "Payment opens in Stripe’s hosted checkout." : "Demo checkout simulates a payment. No money is charged."}</p>
+    <div class="actions-row"><button id="pay" class="primary" type="button">${stripe ? "Pay securely with Stripe" : "Pay in demo"}</button>
+    <button id="release" type="button" class="quiet">Release seats</button></div></div>`;
+  el("pay").onclick = () => act(pay);
+  el("release").onclick = () => act(release);
+  countdown();
+}
+
+async function pay() {
+  const hold = state.hold;
+  const orderPath = "/orders/" + hold.order_id;
+  const checkout = await api(orderPath + "/checkout", {method: "POST", key: hold.checkoutKey, body: {meal: state.meal}});
+  hold.paymentKind = checkout.payment_kind || "mock";
+  hold.checkoutStarted = true;
+  save();
+  if (hold.paymentKind === "stripe") {
+    const link = await api(orderPath + "/payment-link", {method: "POST"});
+    location.assign(link.url);
+    return;
+  }
+  await api(orderPath + "/demo-payment", {method: "POST"});
+  state.receipt = hold.order_id;
+  state.receiptTitle = hold.title;
+  state.receiptDescription = hold.description;
+  delete state.hold;
+  go(9);
+}
+
+function renderReceipt() {
+  const receipt = receipts.get(state.receipt);
+  const status = receipt?.status;
+  let message = "Waiting for payment confirmation";
+  if (status === "CONFIRMED") message = "Your booking is confirmed";
+  else if (receipt?.refund_due) message = "Refund pending";
+  else if (status) message = orderNames[status] || status;
+  if (!receipt && !state.receipt) message = "No booking selected";
+  const when = status === "CONFIRMED" ? "Your seats are booked. You can find this order in My bookings." :
+    "The status below comes from your order. You can safely leave this page and check My bookings later.";
+  const description = state.hold?.order_id === state.receipt ? state.hold.description : state.receiptDescription;
+  const canRetry = receipt?.status === "PENDING_PAYMENT" && state.hold?.order_id === state.receipt;
+  el("step").innerHTML = `<div class="card journey-card checkout">${heading(message, when)}
+    ${description ? "<p>" + escape(description) + "</p>" : ""}
+    ${receipt ? `<div class="receipt"><div class="receipt-row"><span>Booking</span><strong>${escape(state.receiptTitle || receipt.title || titleFor(receipt.event_id))}</strong></div>
+    <div class="receipt-row"><span>Seats</span><strong>${receipt.seat_ids.map(seatLabel).join(", ")}</strong></div>
+    <div class="receipt-row"><span>Total</span><strong>${rupees(receipt.total_paise)}</strong></div></div>` : ""}
+    <div class="actions-row"><button id="again" class="primary" type="button">${canRetry ? "Return to payment" : "Browse shows"}</button>
+    <button id="refresh-receipt" class="subtle" type="button">Refresh status</button></div></div>`;
+  el("again").onclick = () => {
+    if (canRetry) return go(8);
+    state = {step: 0};
+    go(0);
+  };
+  el("refresh-receipt").onclick = () => act(refreshReceipt);
+}
+
+async function refreshReceipt() {
+  if (state.step !== 9 || !state.receipt || !token) return;
+  const id = state.receipt;
+  const lookup = (await api("/orders")).find(row => row.id === id);
+  if (state.step !== 9 || state.receipt !== id) return;
+  if (lookup) {
+    const previous = receipts.get(id);
+    receipts.set(id, lookup);
+    if (!previous || previous.status !== lookup.status || previous.refund_due !== lookup.refund_due) renderReceipt();
+  }
+}
+
+function titleFor(eventId) {
+  const screening = data?.screenings.find(item => item.event_id === eventId);
+  return data?.titles.find(title => title.id === screening?.title_id)?.name || "Event " + eventId;
+}
+
+async function act(action) {
+  if (busy) return;
+  busy = true;
+  el("back").disabled = true;
+  const buttons = [...el("step").querySelectorAll(".actions-row button, #hold-seats")];
+  buttons.forEach(button => { button.disabled = true; });
+  notice();
+  try { await action(); }
+  catch (error) { if (token) notice(error.message, true); }
+  finally {
+    busy = false;
+    el("back").disabled = false;
+    buttons.forEach(button => { button.disabled = false; });
+    if (state.step === 6 && showContext()) { renderSelection(showContext()); void refreshSeats(); }
+    countdown();
+    if (state.step === 9) await refreshReceipt().catch(error => notice(error.message, true));
+  }
+}
+
+async function loadCatalog() {
+  el("step").innerHTML = '<div class="card journey-card"><p>Loading the show calendar…</p></div>';
+  try {
+    data = await api("/catalog");
+    if (returnedOrder && /^[0-9a-f-]{36}$/i.test(returnedOrder)) {
+      if (state.receipt !== returnedOrder) {
+        delete state.receiptTitle;
+        delete state.receiptDescription;
+      }
+      state.receipt = returnedOrder;
+      state.step = 9;
+      returnedOrder = null;
+      save();
+    }
+    if (state.step === 7 && !state.hold) state.step = 6;
+    if (state.step > 0 && state.step < 8 && !state.city) state = {step: 0};
+    render();
+    if (state.step === 9) await refreshReceipt();
+  } catch (error) {
+    notice(error.message, true);
+    el("step").innerHTML = '<button id="retry-catalog" type="button" class="subtle">Retry loading shows</button>';
+    el("retry-catalog").onclick = loadCatalog;
+  }
+}
+
+async function showOrders() {
+  el("orders-dialog").showModal();
+  el("order-list").textContent = "Loading bookings…";
+  try {
+    const orders = await api("/orders");
+    el("order-list").innerHTML = orders.length ? orders.map(order => `<div class="order">
+      <div class="order-top"><strong>${escape(order.title || titleFor(order.event_id))}</strong>
+        <span class="order-state" data-status="${escape(order.status)}">${escape(orderNames[order.status] || order.status)}</span></div>
+      <small>${order.seat_ids.map(seatLabel).join(", ")} · ${rupees(order.total_paise)}</small></div>`).join("") :
+      "<p>You don’t have any bookings yet.</p>";
+  } catch (error) { el("order-list").textContent = error.message; }
+}
+
+async function admin(path) {
+  try {
+    const data = await api(path);
+    el("admin-output").textContent = typeof data === "string" ?
+      data.split("\n").filter(l => l.startsWith("booking_http_duration_seconds")).join("\n") : JSON.stringify(data, null, 2);
+  } catch (error) { el("admin-output").textContent = error.message; }
+}
+
+el("back").onclick = () => {
+  if (state.step === 7) return act(release);
+  if (state.step === 8 && state.hold?.checkoutStarted) return notice("Checkout has started. Finish payment or release the seats.");
+  return go(Math.max(0, state.step - 1));
 };
-document.addEventListener("visibilitychange", () => void refreshMap());
+el("orders-trigger").onclick = showOrders;
+el("admin-trigger").onclick = () => { el("admin-dialog").showModal(); void admin("/admin/stats"); };
+el("admin-stats").onclick = () => admin("/admin/stats");
+el("admin-metrics").onclick = () => admin("/metrics");
+el("signout").onclick = () => setToken(null);
+document.querySelectorAll("[data-close]").forEach(button => button.onclick = () => button.closest("dialog").close());
 
 async function start() {
-  setSession(session);
   try {
-    const [items, options] = await Promise.all([api("/events"), api("/booking-options")]);
-    demoPayment = options.demo_payment_enabled;
-    for (const event of items) {
-      events.set(event.id, event.name);
-      eventPicker.add(new Option(event.name, event.id));
-    }
-    eventPicker.closest("label").hidden = items.length < 2;
-    get("event-title").textContent = items[0]?.name || "No shows available";
-    if (items.length) await refreshMap();
-    else get("availability").textContent = "Check back for upcoming shows.";
-  } catch (error) {
-    get("availability").textContent = "Could not load events. Refresh to try again.";
+    [methods, configuration] = await Promise.all([api("/auth/wizard/methods"), api("/booking-options")]);
+    if (authReturn === "google") {
+      const result = await api("/auth/wizard/google/session", {method: "POST"});
+      setToken(result.access_token);
+    } else if (!jwt()) setToken(null);
+    if (authReturn || returnedOrder) history.replaceState({}, "", "/");
+    if (token) await loadCatalog();
+    else if (authReturn === "error") authNotice("Google sign-in could not be verified. Please try again.");
+  } catch {
+    el("identity-form").innerHTML = '<h2>Sign in</h2><p>Frontrow could not load sign-in options.</p><button type="button" class="subtle" id="retry-start">Retry</button>';
+    el("retry-start").onclick = start;
   }
-  setInterval(refreshMap, 5000);
-  setInterval(clock, 1000);
+  setInterval(refreshSeats, 5500);
+  setInterval(countdown, 1000);
+  setInterval(() => { if (!document.hidden) void refreshReceipt().catch(() => {}); }, 2500);
 }
-start();
+
+void start();

@@ -1,9 +1,10 @@
 # Frontrow ticket booking
 
-FastAPI serves the booking API and HTMX seat grid. PostgreSQL owns holds, orders,
-confirmed seats, idempotency results, and work that must survive a crash. The
-separate mock payment provider stores payment outcomes and its callback queue on
-a persistent SQLite volume. Redis caches seat layout and applies rate limits.
+FastAPI serves a guided booking flow and an HTMX seat grid. PostgreSQL owns
+account verification, showtimes, orders, seat holds, confirmations and
+idempotency records. Redis caches seat layout and applies rate limits. The mock
+payment provider uses SQLite in Compose and a dedicated PostgreSQL schema on
+Render. A configured Stripe Checkout account can process real payments.
 
 ## Run locally
 
@@ -11,19 +12,26 @@ a persistent SQLite volume. Redis caches seat layout and applies rate limits.
 docker compose up --build
 ```
 
-Open `http://localhost:3000/` for the seat grid or `http://localhost:3000/docs`
-for the API. The seat map supports in-page demo checkout. The mock provider's API docs are at `http://localhost:3101/docs`.
-The migration service applies Alembic revisions and seeds a 48-seat event.
-Sign in with `demo` / `demo-booking` or `admin` / `admin-booking`. These
-credentials and the default signing keys are for the local demo. Set
-`JWT_SECRET`, `WEBHOOK_SECRET`, `PROVIDER_TOKEN`, `DEMO_PASSWORD`, and
-`ADMIN_PASSWORD` before the first boot of a shared deployment. Seed passwords
-are applied when the accounts are created.
+Open `http://localhost:3000/` and choose **Try demo sign-in**. Enter the practice
+code shown on the verification screen. Choose a city, movie or live show,
+venue, date, time and format. Select seats to preview the screen from their
+perspective, hold the seats, choose an optional snack, and select **Pay in
+demo**. Confirmation appears in the booking flow.
 
-Select seats, hold them, and choose **Confirm demo booking** to complete a mock
-checkout. To drive callbacks yourself, set `DEMO_PAYMENT_ENABLED=false` on the
-app, start checkout, and use the order ID displayed on the page. This example
-schedules three copies of a successful callback after two seconds.
+The catalog contains fictional listings in Mumbai, Bengaluru and New Delhi.
+It maintains a rolling seven-day calendar in India Standard Time. The 3D seat
+preview illustrates the seating angle. The catalog and visualization represent
+a demonstration rather than a venue inventory integration.
+
+The API docs are at `http://localhost:3000/docs`. Use **I already use a
+password** to sign in as `admin` / `admin-booking` locally. Default local
+credentials and signing keys are for development.
+
+To drive mock callbacks yourself, hold seats and call
+`POST /orders/{id}/checkout` with the user's token and an idempotency key.
+The loopback provider at `http://localhost:3101` accepts callback scenarios
+through its control endpoint. This example schedules three deliveries after
+two seconds.
 
 ```sh
 curl -fsS -X POST "http://localhost:3101/control/$ORDER_ID" \
@@ -47,8 +55,10 @@ flowchart LR
     API --> PG[("PostgreSQL")]
     API -. layout and rate limits .-> Redis[("Redis")]
     API --> Provider["Mock payment service"]
-    Provider --> PDB[("Provider volume")]
+    Provider --> PDB[("SQLite or PostgreSQL")]
     Provider -->|signed webhook| API
+    Browser -. optional hosted checkout .-> Stripe
+    Stripe -. signed webhook .-> API
     Worker["Expiry, reconciliation, notifications"] --> PG
     Worker -->|status and idempotent refund| Provider
 ```
@@ -74,10 +84,9 @@ stateDiagram-v2
 ```
 
 An order is created when the hold succeeds. Checkout records the payment intent
-without extending the hold. A late success can confirm from `EXPIRED`.
-Prohibiting that transition would conflict with the requested late-payment rule.
-A successful payment on a cancelled order is refunded even when all seats
-remain free. While a refund is outstanding, the order is `EXPIRED` with
+without extending the hold. A late success can confirm from `EXPIRED` while every seat is still available
+and the screening is upcoming. A successful payment on a cancelled order or
+a screening that has started is refunded. While a refund is outstanding, the order is `EXPIRED` with
 `refund_due = true`. Admin can see the outstanding obligation.
 
 ## Failure scenarios and how the system handles each
@@ -88,7 +97,7 @@ remain free. While a refund is outstanding, the order is `EXPIRED` with
 | Multi-seat request meets one occupied seat | The transaction rolls back the hold or the tentative confirmation for every seat. A successful payment that cannot win every seat schedules a full refund. |
 | Deadline passes while a request waits for locks | The transaction samples `clock_timestamp()` after acquiring the relevant locks. Seat-map reads derive live holds from the database clock. |
 | Client retries after a lost response | The unique idempotency key, request fingerprint, and response are committed with the order change. A reused key with different input returns 409. |
-| Provider sends repeated or stale callbacks | HMAC covers the raw request body. A unique provider event UUID deduplicates deliveries. An order lock serializes processing, and stale pending events leave a terminal outcome intact. |
+| Provider sends repeated or stale callbacks | HMAC covers the raw request body. A unique provider event ID deduplicates deliveries. An order lock serializes processing, and stale pending events leave a terminal outcome intact. |
 | Provider succeeds after expiry | Booking succeeds only if every seat is still free. A live replacement hold or permanent confirmation blocks it. The refund obligation persists until the provider acknowledges refund. |
 | App dies during checkout | The durable checkout intent lets reconciliation create or look up the same provider payment ID. A retry returns the recorded 202 and the provider creates one payment per order. |
 | App dies after refund at the provider | Reconciliation repeats the refund with the same provider payment ID. The provider returns the existing refund and PostgreSQL records `REFUNDED`. |

@@ -20,6 +20,8 @@ def password_hash(password, salt=None):
 
 
 def verify_password(password, stored):
+    if stored == "disabled":
+        return False
     salt = bytes.fromhex(stored.split(":")[0])
     return hmac.compare_digest(password_hash(password, salt), stored)
 

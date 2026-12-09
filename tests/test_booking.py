@@ -322,3 +322,89 @@ def test_confirmation_cannot_be_deleted_or_duplicated(client, event):
     with pytest.raises(IntegrityError) as deletion, engine.begin() as db:
         sql(db, "DELETE FROM confirmed_seats WHERE event_id = :event", event=event)
     assert deletion.value.orig.sqlstate == "23514"
+
+
+def test_demo_code_is_one_time_and_attempts_are_bounded(client):
+    challenge = client.post("/auth/wizard/challenge", json={"method": "demo"})
+    assert challenge.status_code == 201
+    details = challenge.json()
+    assert details["destination"].endswith("@example.test")
+    body = {"challenge_id": details["challenge_id"], "code": details["demo_code"]}
+    wrong = "000000" if details["demo_code"] != "000000" else "111111"
+    assert client.post("/auth/wizard/verify", json={**body, "code": wrong}).status_code == 401
+    verified = client.post("/auth/wizard/verify", json=body)
+    assert verified.status_code == 200
+    assert client.get("/orders", headers=auth(verified.json()["access_token"])).json() == []
+    assert client.post("/auth/wizard/verify", json=body).status_code == 401
+
+    second = client.post("/auth/wizard/challenge", json={"method": "demo"}).json()
+    wrong = "000000" if second["demo_code"] != "000000" else "111111"
+    for _ in range(5):
+        assert client.post("/auth/wizard/verify", json={
+            "challenge_id": second["challenge_id"], "code": wrong,
+        }).status_code == 401
+    assert client.post("/auth/wizard/verify", json={
+        "challenge_id": second["challenge_id"], "code": second["demo_code"],
+    }).status_code == 401
+
+
+def test_catalog_and_priced_checkout(client):
+    result = client.get("/catalog")
+    assert result.status_code == 200, result.text
+    catalog = result.json()
+    assert {venue["city"] for venue in catalog["venues"]} == {"Mumbai", "Bengaluru", "New Delhi"}
+    assert {title["kind"] for title in catalog["titles"]} == {"MOVIE", "LIVE"}
+    session = next(item for item in reversed(catalog["screenings"])
+                   if item["title_id"] == "orbit" and item["format"] == "3D")
+    assert any(other["venue_id"] == session["venue_id"] and other["date"] == session["date"]
+               and other["time"] == session["time"] and other["title_id"] == "orbit"
+               and other["format"] == "2D" for other in catalog["screenings"])
+    user, = users(1)
+    order = place(client, session["event_id"], user, [45, 46])
+    path = f"/orders/{order}/checkout"
+    first = client.post(path, headers=auth(user, "combo"), json={"meal": "combo"})
+    assert first.status_code == 202
+    assert first.json()["total_paise"] == 2 * session["ticket_paise"] + catalog["meals"]["combo"]
+    replay = client.post(path, headers=auth(user, "combo"), json={"meal": "combo"})
+    assert replay.json() == first.json()
+    assert client.post(path, headers=auth(user), json={"meal": "popcorn"}).status_code == 409
+    assert client.post(f"/orders/{order}/cancel", headers=auth(user)).status_code == 200
+
+
+def test_stripe_webhook_requires_signature_and_matching_amount(client, event, monkeypatch):
+    import hashlib
+    import hmac
+    import json
+
+    from booking import stripe_checkout
+
+    monkeypatch.setattr(stripe_checkout, "WEBHOOK_SECRET", "stripe-fixture-secret")
+    user, = users(1)
+    order_id = place(client, event, user, [1])
+    assert checkout(client, user, order_id).status_code == 202
+    with engine.begin() as db:
+        sql(db, "UPDATE orders SET payment_kind='stripe', total_paise=24900 WHERE id=:id",
+            id=UUID(order_id))
+
+    session_id = "cs_test_" + uuid4().hex
+    event_body = {
+        "id": "evt_" + uuid4().hex, "type": "checkout.session.completed",
+        "data": {"object": {"id": session_id, "metadata": {"order_id": order_id},
+                            "client_reference_id": order_id, "currency": "inr",
+                            "amount_total": 24901, "payment_status": "paid"}},
+    }
+
+    def signed(payload):
+        body = json.dumps(payload).encode()
+        timestamp = str(int(time.time()))
+        signature = hmac.new(b"stripe-fixture-secret", timestamp.encode() + b"." + body,
+                             hashlib.sha256).hexdigest()
+        return stripe_checkout.authentic_event(body, f"t={timestamp},v1={signature}")
+
+    assert stripe_checkout.authentic_event(b"{}", "") is None
+    assert stripe_checkout.webhook(signed(event_body)) is False
+    event_body["data"]["object"]["amount_total"] = 24900
+    assert stripe_checkout.webhook(signed(event_body)) is True
+    assert stripe_checkout.webhook(signed(event_body)) is True
+    assert state(order_id) == "CONFIRMED"
+    invariant()

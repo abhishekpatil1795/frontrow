@@ -69,6 +69,7 @@ def resolve(db, order, payment_status):
                     FROM seats AS s
                     WHERE s.event_id = :event AND s.id = ANY(:seats)
                       AND :cancelled = false
+                      AND NOT EXISTS (SELECT 1 FROM screenings sc WHERE sc.event_id = :event AND sc.starts_at <= :now)
                       AND (s.held_order_id = :order OR s.expires_at IS NULL OR s.expires_at <= :now)
                     ORDER BY s.id ON CONFLICT (event_id, seat_id) DO NOTHING
                 """, event=event, seats=seats, order=order_id, now=now,
@@ -106,7 +107,7 @@ class AllocationLost(Exception):
 def webhook(event):
     with engine.begin() as db:
         order = lock_order(db, event.order_id)
-        if not order or not order["checkout_started_at"]:
+        if not order or order["payment_kind"] != "mock" or not order["checkout_started_at"]:
             return False
         inserted = sql(db, """
             INSERT INTO provider_events (event_id, order_id, status)

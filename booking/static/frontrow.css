@@ -65,7 +65,7 @@ select { display: block; max-width: 190px; margin-top: 4px; border: 1px solid va
   color: #463397; border: 1px solid #dcd7fb; border-bottom-width: 3px; border-radius: 8px;
   background: #f3f0ff; font-size: .76rem; font-weight: 720;
 }
-.seat:hover:enabled { background: #e4dcff; border-color: #aa96f7 }
+.seat[data-state=AVAILABLE]:hover { background: #e4dcff; border-color: #aa96f7 }
 .seat[aria-pressed=true] { background: var(--purple); border-color: #392ab8; color: #fff }
 .seat[aria-pressed=true]:hover { background: var(--purple-dark); border-color: #392ab8 }
 .seat[data-state=HELD] { color: #845419; border-color: #f0dbb6; background: #fdf3de }
@@ -133,3 +133,80 @@ dialog::backdrop { background: #201b37a3 }
   .stage { margin-bottom: 12px }
   select { max-width: 120px }
 }
+
+.identity {
+  min-height: min(620px, calc(100vh - 135px)); display: grid; grid-template-columns: 1.02fr 1fr;
+  background: #fff; border: 1px solid var(--line); border-radius: 23px; overflow: hidden;
+}
+.identity-art {
+  display: flex; align-items: end; padding: clamp(25px, 4.4vw, 60px); color: #fff;
+  background: linear-gradient(0deg,#100c29ed,transparent 76%),url("/static/meridian.webp") 70% center / cover;
+}
+.identity-art h1 { font-size: clamp(2.55rem, 5.4vw, 5.2rem); line-height: .96; letter-spacing: -.077em; max-width: 10ch; margin: 0 }
+.identity-art p { color: #ebe6f9; max-width: 33ch; margin: 19px 0 0; line-height: 1.5 }
+.identity-form { width: 100%; max-width: 485px; margin: auto; padding: clamp(24px, 5vw, 61px) }
+.identity-form h2, .step-heading h1 { font-size: clamp(1.9rem, 4vw, 3.25rem); letter-spacing: -.065em; margin: 0; line-height: 1.03 }
+.identity-form p, .step-heading p { color: var(--muted); line-height: 1.5 }
+.identity-form form, .identity-fields { display: grid; gap: 12px }
+.identity-form label { display: grid; gap: 6px; font-weight: 670; font-size: .85rem }
+.identity-form input { width: 100%; border: 1px solid #d4d0e1; border-radius: 10px; padding: 12px }
+.identity-form input[name=code] { font-size: 1.35rem; letter-spacing: .29em; font-variant-numeric: tabular-nums }
+.sign-tabs, .filters { display: flex; flex-wrap: wrap; gap: 7px; margin: 17px 0 12px }
+.sign-tabs .subtle[aria-pressed=true], .filters .subtle[aria-pressed=true] { border-color: #9c89f4; color: var(--purple-dark); background: #f0ecfe }
+.secondary-login { display: grid; grid-template-columns: 1fr; gap: 7px; margin-top: 13px }
+.identity-form .identity-error { font-size: .83rem; margin: 10px 0 0; color: #a22540 }
+.identity-form .demo-code { color: #463188; background: #f0eaff; border-radius: 9px; padding: 9px 11px; font-size: .86rem }
+.journey-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 19px }
+#progress { display: flex; justify-content: end; flex-wrap: wrap; gap: 4px 12px; list-style: none; padding: 0; margin: 0; color: #6b6779; font-size: .77rem; font-weight: 650 }
+#progress li[aria-current=step] { color: var(--purple-dark); background: #eee9fc; border-radius: 6px; padding: 3px 6px; margin-block: -3px }
+.journey-card { padding: clamp(19px, 4vw, 39px); min-height: 250px }
+.step-heading { margin-bottom: 21px }
+.step-heading p { margin: 9px 0 0 }
+.choice-list { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 13px }
+.choice,.film-card {
+  border: 1px solid var(--line); border-radius: 13px; text-align: left; background: #fff;
+  color: var(--ink); overflow: hidden; display: grid; padding: 0; align-content: start;
+}
+.choice:hover,.film-card:hover { border-color: #a594eb; background: #faf8ff }
+.choice { padding: 17px; gap: 5px }
+.choice strong,.film-card strong { font-size: 1rem; line-height: 1.25 }
+.choice small,.film-card small,.receipt-label { color: var(--muted); font-size: .81rem; line-height: 1.4 }
+.films { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 14px }
+.film-card img { width: 100%; aspect-ratio: 1.65; object-fit: cover }
+.film-card div { display: grid; gap: 6px; padding: 14px }
+.film-card p { margin: 0; font-size: .82rem }
+.seat-stage { align-items: start; grid-template-columns: minmax(0,1fr) minmax(285px,.65fr); margin-top: 0 }
+.seat-stage .summary { position: static }
+.seat-stage .primary { margin-top: 16px }
+.preview-frame { position: relative; overflow: hidden; border-radius: 11px; background: #15102d; margin-top: 15px }
+.preview-frame canvas { display: block; width: 100%; aspect-ratio: 1.62 }
+.preview-frame .preview-caption { position: absolute; bottom: 8px; left: 9px; border-radius: 5px; padding: 4px 8px; background: #1a1539e8; color: #f2edff; font-size: .73rem }
+.seat[data-state=AVAILABLE] { color: #12523e; border-color: #87cdb1; background: #dff6e9 }
+.seat[data-state=AVAILABLE]:hover { background: #c0eed9; border-color: #44a783 }
+.seat[data-state=HELD] { color: #683c00; border-color: #d89827; background: #ffd787 }
+.seat[data-state=BOOKED] { color: #74233a; border-color: #db7f96; background: #f7bccb; text-decoration: line-through }
+.seat[aria-pressed=true][data-state=AVAILABLE],.seat[aria-pressed=true][data-state=AVAILABLE]:hover { background: var(--purple); border-color: #392ab8; color: #fff }
+.legend .legend-available { background: #dff6e9; border-color: #66b895 }
+.legend .legend-held { background: #ffd787; border-color: #d89827 }
+.legend .legend-booked { background: #f7bccb; border-color: #db7f96 }
+.checkout { max-width: 720px; margin: auto }
+.checkout .choice-list { margin-bottom: 17px }
+.choice[aria-pressed=true] { border-color: var(--purple); background: #f1edff; box-shadow: inset 0 0 0 1px var(--purple) }
+.receipt { display: grid; gap: 8px; border: 1px solid var(--line); border-radius: 12px; padding: 15px; margin-block: 16px }
+.receipt-row { display: flex; justify-content: space-between; align-items: baseline; gap: 12px }
+.receipt-row + .receipt-total { border-top: 1px solid var(--line); padding-top: 9px }
+.actions-row { display: flex; align-items: center; flex-wrap: wrap; gap: 9px; margin-top: 14px }
+.actions-row .primary { width: auto; min-width: 156px }
+#notice { margin-top: 12px }
+@media (max-width: 750px) {
+  .identity { grid-template-columns: 1fr }
+  .identity-art { min-height: 190px; padding: 22px }
+  .identity-art h1 { font-size: clamp(2.4rem, 8vw, 4.2rem); max-width: 15ch }
+  .identity-art p { margin-top: 8px; font-size: .88rem }
+  .identity-form { max-width: 530px }
+  .choice-list,.films { grid-template-columns: repeat(2,minmax(0,1fr)) }
+  #progress { gap: 5px }
+  #progress li:not([aria-current=step]) { display: none }
+  .seat-stage { grid-template-columns: minmax(0,1fr) }
+}
+@media (max-width: 365px) { .choice-list,.films { grid-template-columns: 1fr } }

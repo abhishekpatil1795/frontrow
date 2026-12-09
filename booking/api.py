@@ -2,7 +2,7 @@ import hmac
 import os
 import time
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
@@ -12,13 +12,15 @@ from fastapi.staticfiles import StaticFiles
 from prometheus_client import CONTENT_TYPE_LATEST, Histogram, generate_latest
 from pydantic import BaseModel, Field, ValidationError
 
-from booking import orders
+from booking import catalog, orders, stripe_checkout, wizard_auth
 from booking.auth import admin_only, identity, password_hash, token, verify_password
 from booking.db import engine, rows, sql
 from booking.optimization import rate_limit, seat_layout
 from booking.payment import ProviderEvent, provider, signature, webhook
 
 app = FastAPI(title="Frontrow booking")
+app.include_router(catalog.router)
+app.include_router(wizard_auth.router)
 STATIC = Path(__file__).with_name("static")
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
 DEMO_PAYMENT_ENABLED = os.getenv("DEMO_PAYMENT_ENABLED", "true").lower() == "true"
@@ -50,6 +52,10 @@ class Hold(BaseModel):
     seat_ids: list[Annotated[int, Field(gt=0, le=2147483647)]] = Field(min_length=1, max_length=100)
 
 
+class Checkout(BaseModel):
+    meal: Literal["none", "popcorn", "combo"] = "none"
+
+
 @app.get("/", include_in_schema=False)
 def index():
     return FileResponse(Path(__file__).with_name("index.html"))
@@ -57,7 +63,7 @@ def index():
 
 @app.get("/booking-options")
 def booking_options():
-    return {"demo_payment_enabled": DEMO_PAYMENT_ENABLED}
+    return {"demo_payment_enabled": DEMO_PAYMENT_ENABLED, "stripe_enabled": stripe_checkout.ENABLED}
 
 
 @app.get("/health")
@@ -136,11 +142,11 @@ def render_seat_grid(grid):
             column = index + 2 + (index >= 4)
             label = f"{row_name}{index + 1}"
             state = seat["state"]
-            disabled = "disabled" if state != "AVAILABLE" else ""
+            pressed = 'aria-pressed="false"' if state == "AVAILABLE" else ""
             fragments.append(
                 f'<button type="button" class="seat" style="grid-column:{column}" '
                 f'data-seat="{seat["id"]}" data-label="{label}" data-state="{state}" '
-                f'aria-label="Seat {label}, {state.lower()}" aria-pressed="false" {disabled}>'
+                f'aria-label="Seat {label}, {state.lower()}" {pressed}>'
                 f'{index + 1}</button>'
             )
         fragments.append(f'<span class="row-name" aria-hidden="true">{row_name}</span></div>')
@@ -161,15 +167,39 @@ def hold(event_id: int, payload: Hold, user: User, key: Key, request: Request):
 
 
 @app.post("/orders/{order_id}/checkout", status_code=202)
-def checkout(order_id: UUID, user: User, key: Key, request: Request):
+def checkout(order_id: UUID, user: User, key: Key, request: Request, payload: Checkout | None = None):
     rate_limit(request, user["id"])
+    meal = payload.meal if payload else "none"
+    payment_kind = "stripe" if stripe_checkout.ENABLED else "mock"
     status, body = orders.idempotent(
-        user["id"], "checkout", key, str(order_id),
-        lambda db: orders.checkout(db, user["id"], order_id),
+        user["id"], "checkout", key, str(order_id) if meal == "none" else [str(order_id), meal],
+        lambda db: orders.checkout(db, user["id"], order_id, meal, payment_kind),
     )
-    if status == 202:
+    if status == 202 and body.get("payment_kind", "mock") == "mock":
         provider("PUT", f"/payments/{order_id}")
     return JSONResponse(dict(sorted(body.items())), status_code=status)
+
+
+@app.post("/orders/{order_id}/payment-link")
+def payment_link(order_id: UUID, user: User, request: Request):
+    rate_limit(request, user["id"])
+    order = stripe_checkout.active_order(order_id, user["id"])
+    if not order:
+        raise HTTPException(409, "This order has no active payment hold.")
+    url = stripe_checkout.checkout_link(order)
+    if not url:
+        raise HTTPException(503, "Unable to open checkout. Try again if the hold is still active.")
+    return {"url": url}
+
+
+@app.post("/webhooks/stripe", status_code=204)
+async def stripe_callback(request: Request):
+    event = stripe_checkout.authentic_event(await request.body(), request.headers.get("stripe-signature", ""))
+    if not event:
+        raise HTTPException(401, "Invalid Stripe signature")
+    if not await run_in_threadpool(stripe_checkout.webhook, event):
+        raise HTTPException(422, "Payment details did not match the order")
+    return Response(status_code=204)
 
 
 @app.post("/orders/{order_id}/demo-payment", status_code=202)
@@ -181,6 +211,7 @@ def demo_payment(order_id: UUID, user: User, request: Request):
         order = sql(db, """
             SELECT status, cancelled_at, refund_due
             FROM orders WHERE id = :id AND user_id = :user AND checkout_started_at IS NOT NULL
+              AND payment_kind = 'mock'
         """, id=order_id, user=user["id"]).mappings().one_or_none()
     if not order:
         raise HTTPException(404, "Payment intent not found")
