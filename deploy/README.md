@@ -47,3 +47,26 @@ a simulated payment. Set `DEMO_LOGIN_ENABLED=false` after enabling at least one
 real sign-in method if visitors should use verified contacts only. Set
 `DEMO_PAYMENT_ENABLED=false` to disable browser-driven mock charges. The mock
 provider control API remains reachable only from the Render web container.
+
+
+## Runtime hardening
+
+`APP_ENV=dev` enables local defaults. Every other value requires non-default
+`JWT_SECRET`, `WEBHOOK_SECRET`, `PROVIDER_TOKEN` and `ADMIN_PASSWORD`.
+Production starts with demo login, demo payments, and interactive API docs
+disabled by default. Enable those features explicitly only for a suitable
+environment. Set `ENABLE_DOCS=true` when the API schema should be available.
+
+Rate limits use the socket peer unless forwarding is explicitly configured.
+Launch Uvicorn with `--no-proxy-headers` so the app can validate the original
+peer. Set `FORWARDED_ALLOW_IPS` to the trusted proxy CIDRs and
+`TRUSTED_PROXY_COUNT` to the number of trusted entries at the right-hand end
+of `X-Forwarded-For`. For a Render edge that guarantees one appended client
+entry and prevents direct instance access, use `TRUSTED_PROXY_COUNT=1` and
+verify the observed client address before permitting a wildcard peer. Leave
+forwarding disabled on any listener that clients can reach directly.
+
+An OTP outage is fail-closed. Configure Redis before enabling contact
+verification. `OTP_DAILY_IP_LIMIT`, `DEMO_HOURLY_IP_LIMIT`, and
+`OTP_MOBILE_COUNTRY_CODES` control verification sends. The existing
+Redis rate-limit availability policy continues to apply to other routes.

@@ -1,9 +1,10 @@
-import hashlib
 import json
 import os
 
 from fastapi import HTTPException
 from redis import Redis, RedisError
+
+from booking.security import ip_key
 
 redis = Redis.from_url(os.getenv("REDIS_URL", "redis://redis:6379/0"), decode_responses=True,
                        socket_timeout=0.15, socket_connect_timeout=0.15, retry_on_timeout=False)
@@ -18,8 +19,7 @@ increment = redis.register_script("""
 
 
 def rate_limit(request, user_id=None):
-    ip = request.client.host if request.client else "unknown"
-    scopes = {"ip:" + hashlib.sha256(ip.encode()).hexdigest(): IP_LIMIT}
+    scopes = {"ip:" + ip_key(request): IP_LIMIT}
     if user_id is not None:
         scopes[f"user:{user_id}"] = USER_LIMIT
     try:
@@ -28,6 +28,19 @@ def rate_limit(request, user_id=None):
                 raise HTTPException(429, "Rate limit exceeded")
     except RedisError:
         return
+
+
+def limit_otp(request, method):
+    ip = ip_key(request)
+    checks = [("otp", int(os.getenv("OTP_DAILY_IP_LIMIT", "20")), 86400)]
+    if method == "demo":
+        checks.append(("demo", int(os.getenv("DEMO_HOURLY_IP_LIMIT", "10")), 3600))
+    try:
+        for scope, limit, window in checks:
+            if increment(keys=[f"booking:rate:{scope}:{ip}"], args=[window]) > limit:
+                raise HTTPException(429, "Verification limit reached. Try again later.")
+    except RedisError:
+        raise HTTPException(503, "Verification is temporarily unavailable.") from None
 
 
 def seat_layout(event_id, load):

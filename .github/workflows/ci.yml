@@ -5,6 +5,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 12
     env:
+      APP_ENV: dev
       DATABASE_URL: postgresql+psycopg://booking:booking@127.0.0.1:5433/booking
       IP_RATE_LIMIT: "100000"
       USER_RATE_LIMIT: "100000"
@@ -14,7 +15,7 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-      - run: pip install -r requirements.txt
+      - run: pip install -r requirements-dev.txt
       - run: docker compose -f compose.yaml -f compose.test.yaml up -d --build --wait
       - run: python -m pytest -q
       - run: python -m load.run --vus 10 --iterations 60

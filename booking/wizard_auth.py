@@ -15,8 +15,9 @@ from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
 
 from booking.auth import JWT_SECRET, token
+from booking.config import DEV, flag
 from booking.db import engine, sql
-from booking.optimization import rate_limit
+from booking.optimization import limit_otp, rate_limit
 
 router = APIRouter(prefix="/auth/wizard")
 RESEND_KEY = os.getenv("RESEND_API_KEY")
@@ -28,10 +29,12 @@ GOOGLE_ID = os.getenv("GOOGLE_CLIENT_ID")
 GOOGLE_SECRET = os.getenv("GOOGLE_CLIENT_SECRET")
 ORIGIN = (os.getenv("PUBLIC_SITE_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").rstrip("/")
 GOOGLE_ENABLED = bool(GOOGLE_ID and GOOGLE_SECRET and ORIGIN)
-DEMO_ENABLED = os.getenv("DEMO_LOGIN_ENABLED", "true").lower() == "true"
+DEMO_ENABLED = flag("DEMO_LOGIN_ENABLED", DEV)
 CALLBACK = ORIGIN + "/auth/wizard/google/callback"
 GOOGLE_FLOW = "frontrow_google_flow"
 GOOGLE_TICKET = "frontrow_google_ticket"
+MOBILE_PREFIXES = tuple(prefix.strip() for prefix in os.getenv("OTP_MOBILE_COUNTRY_CODES", "").split(",")
+                        if prefix.strip())
 
 
 class Challenge(BaseModel):
@@ -58,7 +61,7 @@ def normalize(method, value):
         return value
     if method == "mobile":
         cleaned = re.sub(r"[()\s-]", "", value)
-        if re.fullmatch(r"\+[1-9][0-9]{7,14}", cleaned):
+        if re.fullmatch(r"\+[1-9][0-9]{7,14}", cleaned) and (not MOBILE_PREFIXES or cleaned.startswith(MOBILE_PREFIXES)):
             return cleaned
     raise HTTPException(422, "Enter a valid email address or a phone number with country code.")
 
@@ -94,6 +97,7 @@ def start(payload: Challenge, request: Request):
     if not methods()[payload.method]:
         raise HTTPException(503, "This sign-in method is not configured.")
     identifier = normalize(payload.method, payload.identifier)
+    limit_otp(request, payload.method)
     challenge = uuid4()
     code = f"{secrets.randbelow(1_000_000):06d}"
     with engine.begin() as db:

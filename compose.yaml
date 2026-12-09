@@ -2,6 +2,7 @@ x-booking: &booking
   image: ticket-booking:local
   build: .
   environment: &booking-env
+    APP_ENV: dev
     DATABASE_URL: postgresql+psycopg://booking:booking@postgres:5432/booking
     REDIS_URL: redis://redis:6379/0
     JWT_SECRET: ${JWT_SECRET:-local-only-change-this-signing-key}
@@ -38,8 +39,12 @@ services:
   provider:
     <<: *booking
     command: ["uvicorn", "booking.mock_provider:app", "--host", "0.0.0.0", "--port", "3101"]
-    volumes:
-      - payments:/data
+    environment:
+      <<: *booking-env
+      PROVIDER_USE_POSTGRES: "true"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
     ports:
       - "127.0.0.1:3101:3101"
     healthcheck:
@@ -49,7 +54,7 @@ services:
       retries: 20
   app:
     <<: *booking
-    command: ["uvicorn", "booking.api:app", "--host", "0.0.0.0", "--port", "3000", "--backlog", "2048"]
+    command: ["uvicorn", "booking.api:app", "--host", "0.0.0.0", "--port", "3000", "--backlog", "2048", "--no-proxy-headers"]
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -77,4 +82,3 @@ services:
       no_proxy: app,provider
 volumes:
   database:
-  payments:

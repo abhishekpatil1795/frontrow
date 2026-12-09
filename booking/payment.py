@@ -7,12 +7,14 @@ from uuid import UUID
 import httpx
 from pydantic import BaseModel
 
+from booking.config import secret
 from booking.db import engine, sql
-from booking.orders import database_time, lock_order, lock_seats, notify, order_seats, release
+from booking.orders import (MAX_EVENT_SEATS, database_time, event_seat_count, lock_order, lock_seats,
+                            notify, order_seats, release)
 
 PROVIDER_URL = os.getenv("PROVIDER_URL", "http://provider:3101")
-PROVIDER_TOKEN = os.getenv("PROVIDER_TOKEN", "local-provider-control")
-WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "local-webhook-secret").encode()
+PROVIDER_TOKEN = secret("PROVIDER_TOKEN")
+WEBHOOK_SECRET = secret("WEBHOOK_SECRET").encode()
 
 
 class ProviderEvent(BaseModel):
@@ -39,7 +41,8 @@ def provider(method, path, *, json=None):
 
 def expire_locked(db, order, now):
     changed = sql(db, """
-        UPDATE orders SET status = 'EXPIRED'
+        UPDATE orders SET status = 'EXPIRED',
+            next_reconcile_at = CASE WHEN checkout_started_at IS NOT NULL THEN :now END
         WHERE id = :id AND status = 'PENDING_PAYMENT' AND expires_at <= :now
     """, id=order["id"], now=now).rowcount
     if changed:
@@ -48,10 +51,17 @@ def expire_locked(db, order, now):
 
 
 def resolve(db, order, payment_status):
-    if not order["checkout_started_at"] or order["payment_resolved_at"] or order["refund_due"]:
+    if not order["checkout_started_at"] or order["refund_due"] or payment_status == "pending":
         return
-    if payment_status == "pending":
-        return
+    if order["payment_resolved_at"]:
+        if payment_status != "succeeded" or not order["reconciliation_stopped"]:
+            return
+        sql(db, """
+            UPDATE orders SET payment_resolved_at=NULL, reconciliation_stopped=false, reconcile_attempts=0
+            WHERE id=:id AND reconciliation_stopped
+        """, id=order["id"])
+    if payment_status == "succeeded":
+        sql(db, "SELECT id FROM users WHERE id=:user FOR NO KEY UPDATE", user=order["user_id"])
     seats = order_seats(db, order)
     event = order["event_id"]
     order_id = order["id"]
@@ -61,6 +71,7 @@ def resolve(db, order, payment_status):
     if payment_status == "failed":
         status = "EXPIRED" if order["cancelled_at"] else "FAILED"
     else:
+        allowed = event_seat_count(db, order["user_id"], event, now, order_id) + len(seats) <= MAX_EVENT_SEATS
         try:
             with db.begin_nested():
                 confirmed = sql(db, """
@@ -68,17 +79,17 @@ def resolve(db, order, payment_status):
                     SELECT s.event_id, s.id, :order
                     FROM seats AS s
                     WHERE s.event_id = :event AND s.id = ANY(:seats)
-                      AND :cancelled = false
+                      AND :eligible = true
                       AND NOT EXISTS (SELECT 1 FROM screenings sc WHERE sc.event_id = :event AND sc.starts_at <= :now)
                       AND (s.held_order_id = :order OR s.expires_at IS NULL OR s.expires_at <= :now)
                     ORDER BY s.id ON CONFLICT (event_id, seat_id) DO NOTHING
                 """, event=event, seats=seats, order=order_id, now=now,
-                     cancelled=order["cancelled_at"] is not None)
+                     eligible=allowed and order["cancelled_at"] is None)
                 if confirmed.rowcount != len(seats):
                     raise AllocationLost
         except AllocationLost:
             sql(db, """
-                UPDATE orders SET status = 'EXPIRED', refund_due = true, next_reconcile_at = :now
+                UPDATE orders SET status = 'EXPIRED', refund_due = true, next_reconcile_at = :now, reconcile_attempts = 0
                 WHERE id = :id AND status IN ('PENDING_PAYMENT', 'EXPIRED')
                   AND payment_resolved_at IS NULL
             """, id=order_id, now=now)
@@ -127,3 +138,12 @@ def acknowledge_refund(order_id):
         """, id=order_id)
         if changed.rowcount:
             notify(db, order_id, "REFUNDED")
+
+
+
+def stop_unpaid(order_id):
+    with engine.begin() as db:
+        sql(db, """
+            UPDATE orders SET payment_resolved_at=clock_timestamp(), reconciliation_stopped=true
+            WHERE id=:id AND status='EXPIRED' AND NOT refund_due AND payment_resolved_at IS NULL
+        """, id=order_id)

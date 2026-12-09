@@ -3,8 +3,7 @@
 FastAPI serves a guided booking flow and an HTMX seat grid. PostgreSQL owns
 account verification, showtimes, orders, seat holds, confirmations and
 idempotency records. Redis caches seat layout and applies rate limits. The mock
-payment provider uses SQLite in Compose and a dedicated PostgreSQL schema on
-Render. A configured Stripe Checkout account can process real payments.
+payment provider uses a dedicated PostgreSQL schema in Compose and on hosted deployments. A configured Stripe Checkout account can process real payments.
 
 ## Run locally
 
@@ -115,7 +114,8 @@ the app container and pauses Redis and the worker during specific tests.
 ```sh
 python -m venv .venv
 . .venv/bin/activate
-pip install -r requirements.txt
+pip install -r requirements-dev.txt
+export APP_ENV=dev
 export DATABASE_URL=postgresql+psycopg://booking:booking@127.0.0.1:5433/booking
 export IP_RATE_LIMIT=100000 USER_RATE_LIMIT=100000
 docker compose -f compose.yaml -f compose.test.yaml up -d --build --wait

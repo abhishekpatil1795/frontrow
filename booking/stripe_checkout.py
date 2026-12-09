@@ -10,7 +10,7 @@ import httpx
 
 from booking.db import engine, sql
 from booking.orders import lock_order
-from booking.payment import acknowledge_refund, resolve
+from booking.payment import acknowledge_refund, resolve, stop_unpaid
 
 KEY = os.getenv("STRIPE_SECRET_KEY")
 WEBHOOK_SECRET = os.getenv("STRIPE_WEBHOOK_SECRET")
@@ -146,14 +146,8 @@ def webhook(event):
 
 def reconcile(row):
     if not row["gateway_session"]:
-        # A browser receives a checkout URL only after the session id is stored.
-        # Once an unused hold expires, there is no reachable checkout to reconcile.
-        with engine.begin() as db:
-            sql(db, """
-                UPDATE orders SET payment_resolved_at=clock_timestamp()
-                WHERE id=:id AND gateway_session IS NULL AND status='EXPIRED'
-                  AND expires_at <= statement_timestamp()
-            """, id=row["id"])
+        if row["past_grace"]:
+            stop_unpaid(row["id"])
         return
     session = stripe("GET", "/checkout/sessions/" + row["gateway_session"])
     if not session:
@@ -183,7 +177,14 @@ def reconcile(row):
         if refunded and refunded.get("status") == "succeeded":
             acknowledge_refund(row["id"])
         return
+    if row["status"] == "EXPIRED" and session.get("status") == "open":
+        path = "/checkout/sessions/" + row["gateway_session"] + "/expire"
+        session = stripe("POST", path) or session
     if session.get("payment_status") == "paid":
         apply_session(session, "succeeded")
     elif session.get("status") == "expired":
-        apply_session(session, "failed")
+        if row["status"] == "EXPIRED":
+            if row["past_grace"]:
+                stop_unpaid(row["id"])
+        else:
+            apply_session(session, "failed")

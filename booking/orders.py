@@ -9,6 +9,8 @@ from booking.db import engine, rows, sql
 
 HOLD_SECONDS = int(os.getenv("HOLD_SECONDS", "300"))
 MAX_SEATS = int(os.getenv("MAX_SEATS_PER_USER", "6"))
+MAX_EVENT_SEATS = int(os.getenv("MAX_CONFIRMED_SEATS_PER_USER_PER_EVENT", "6"))
+MAX_IP_EVENT_HOLDS = int(os.getenv("MAX_LIVE_HOLDS_PER_IP_PER_EVENT", "24"))
 
 
 def database_time(db):
@@ -48,10 +50,25 @@ def release(db, order):
     """, event=order["event_id"], order=order["id"])
 
 
-def hold(db, user_id, event_id, seats):
+def event_seat_count(db, user_id, event_id, now, excluded_order=None):
+    return sql(db, """
+        SELECT (
+            SELECT count(*) FROM confirmed_seats c JOIN orders o ON o.id=c.order_id
+            WHERE c.event_id=:event AND o.user_id=:user
+        ) + (
+            SELECT count(*) FROM seats s JOIN orders o ON o.id=s.held_order_id
+            WHERE s.event_id=:event AND o.user_id=:user AND s.expires_at > :now
+              AND o.id IS DISTINCT FROM :excluded
+        )
+    """, user=user_id, event=event_id, now=now, excluded=excluded_order).scalar_one()
+
+
+def hold(db, user_id, event_id, seats, hold_ip):
     if len(seats) > MAX_SEATS:
         return 409, {"detail": "Seat hold limit exceeded"}
     sql(db, "SELECT id FROM users WHERE id = :user FOR NO KEY UPDATE", user=user_id)
+    sql(db, "SELECT pg_advisory_xact_lock(hashtextextended(:quota, 0))",
+        quota=f"hold-ip:{event_id}:{hold_ip}")
     if len(lock_seats(db, event_id, seats)) != len(seats):
         return 404, {"detail": "Seat not found"}
     now = database_time(db)
@@ -66,14 +83,23 @@ def hold(db, user_id, event_id, seats):
     if held + len(seats) > MAX_SEATS:
         return 409, {"detail": "Seat hold limit exceeded"}
 
+    if event_seat_count(db, user_id, event_id, now) + len(seats) > MAX_EVENT_SEATS:
+        return 409, {"detail": "Per-event seat limit exceeded"}
+    ip_seats = sql(db, """
+        SELECT count(*) FROM seats s JOIN orders o ON o.id=s.held_order_id
+        WHERE s.event_id=:event AND o.hold_ip=:ip AND s.expires_at > :now
+    """, event=event_id, ip=hold_ip, now=now).scalar_one()
+    if ip_seats + len(seats) > MAX_IP_EVENT_HOLDS:
+        return 409, {"detail": "Per-event seat hold limit reached for this network"}
+
     order_id = uuid4()
     expires = now + timedelta(seconds=HOLD_SECONDS)
     if screening:
         expires = min(expires, screening)
     sql(db, """
-        INSERT INTO orders (id, user_id, event_id, created_at, expires_at)
-        VALUES (:order, :user, :event, :now, :expires)
-    """, order=order_id, user=user_id, event=event_id, now=now, expires=expires)
+        INSERT INTO orders (id, user_id, event_id, created_at, expires_at, hold_ip)
+        VALUES (:order, :user, :event, :now, :expires, :ip)
+    """, order=order_id, user=user_id, event=event_id, now=now, expires=expires, ip=hold_ip)
     sql(db, """
         INSERT INTO order_seats (order_id, event_id, seat_id)
         SELECT :order, :event, id FROM unnest(CAST(:seats AS integer[])) AS ids(id)
@@ -133,6 +159,13 @@ def idempotent(user, operation, key, payload, action):
     request_hash = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
     params = {"user": user, "op": operation, "key": key}
     with engine.begin() as db:
+        sql(db, "LOCK TABLE idempotency IN ROW EXCLUSIVE MODE")
+        archived = sql(db, """
+            SELECT request_hash, status_code, body FROM idempotency_archive
+            WHERE user_id = :user AND operation = :op AND key = :key
+        """, **params).mappings().one_or_none()
+        if archived:
+            return replay(archived, request_hash)
         inserted = sql(db, """
             INSERT INTO idempotency (user_id, operation, key, request_hash)
             VALUES (:user, :op, :key, :digest) ON CONFLICT DO NOTHING
@@ -142,9 +175,7 @@ def idempotent(user, operation, key, payload, action):
                 SELECT request_hash, status_code, body FROM idempotency
                 WHERE user_id = :user AND operation = :op AND key = :key
             """, **params).mappings().one()
-            if record["request_hash"] != request_hash:
-                return 409, {"detail": "Idempotency key already used with another request"}
-            return record["status_code"], record["body"]
+            return replay(record, request_hash)
 
         try:
             with db.begin_nested():
@@ -158,6 +189,12 @@ def idempotent(user, operation, key, payload, action):
         return status, body
 
 
+def replay(record, request_hash):
+    if record["request_hash"] != request_hash:
+        return 409, {"detail": "Idempotency key already used with another request"}
+    return record["status_code"], record["body"]
+
+
 def cancel(db, user_id, order_id):
     order = lock_order(db, order_id)
     if not order or order["user_id"] != user_id:
@@ -165,7 +202,8 @@ def cancel(db, user_id, order_id):
     lock_seats(db, order["event_id"], order_seats(db, order))
     now = database_time(db)
     updated = sql(db, """
-        UPDATE orders SET status = 'EXPIRED', cancelled_at = :now
+        UPDATE orders SET status = 'EXPIRED', cancelled_at = :now,
+            next_reconcile_at = CASE WHEN checkout_started_at IS NOT NULL THEN :now END
         WHERE id = :id AND status = 'PENDING_PAYMENT' AND expires_at > :now
     """, id=order_id, now=now)
     if not updated.rowcount:

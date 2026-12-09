@@ -1,6 +1,5 @@
 import hashlib
 import hmac
-import os
 import secrets
 import time
 from typing import Annotated
@@ -9,7 +8,9 @@ import jwt
 from fastapi import Depends, HTTPException
 from fastapi.security import OAuth2PasswordBearer
 
-JWT_SECRET = os.getenv("JWT_SECRET", "local-only-change-this-signing-key")
+from booking.config import secret
+
+JWT_SECRET = secret("JWT_SECRET")
 bearer = OAuth2PasswordBearer(tokenUrl="/auth/login")
 
 
@@ -19,11 +20,15 @@ def password_hash(password, salt=None):
     return salt.hex() + ":" + digest.hex()
 
 
+DUMMY_PASSWORD_HASH = password_hash("unused-dummy-password", bytes(16))
+
+
 def verify_password(password, stored):
-    if stored == "disabled":
-        return False
-    salt = bytes.fromhex(stored.split(":")[0])
-    return hmac.compare_digest(password_hash(password, salt), stored)
+    valid_hash = isinstance(stored, str) and len(stored) == len(DUMMY_PASSWORD_HASH)
+    candidate = stored if valid_hash else DUMMY_PASSWORD_HASH
+    salt = bytes.fromhex(candidate.split(":")[0])
+    matches = hmac.compare_digest(password_hash(password, salt), candidate)
+    return valid_hash and matches
 
 
 def token(user_id, admin):

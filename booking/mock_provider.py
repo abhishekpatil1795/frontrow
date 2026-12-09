@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
 
+from booking.config import validate_secrets
 from booking.payment import PROVIDER_TOKEN, signature
 
 from booking.provider_store import (
@@ -48,6 +49,7 @@ async def deliver():
 
 @asynccontextmanager
 async def lifespan(_):
+    validate_secrets()
     await run_in_threadpool(initialize)
     task = asyncio.create_task(deliver())
     try:

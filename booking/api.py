@@ -1,6 +1,7 @@
 import hmac
 import os
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Literal
 from uuid import UUID
@@ -14,16 +15,27 @@ from pydantic import BaseModel, Field, ValidationError
 
 from booking import catalog, orders, stripe_checkout, wizard_auth
 from booking.auth import admin_only, identity, password_hash, token, verify_password
+from booking.config import DEV, flag, validate_secrets
 from booking.db import engine, rows, sql
 from booking.optimization import rate_limit, seat_layout
 from booking.payment import ProviderEvent, provider, signature, webhook
+from booking.security import SECURITY_HEADERS, ip_key
 
-app = FastAPI(title="Frontrow booking")
+@asynccontextmanager
+async def lifespan(_):
+    validate_secrets()
+    yield
+
+
+docs = DEV or flag("ENABLE_DOCS")
+app = FastAPI(title="Frontrow booking", lifespan=lifespan,
+              docs_url="/docs" if docs else None, redoc_url="/redoc" if docs else None,
+              openapi_url="/openapi.json" if docs else None)
 app.include_router(catalog.router)
 app.include_router(wizard_auth.router)
 STATIC = Path(__file__).with_name("static")
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
-DEMO_PAYMENT_ENABLED = os.getenv("DEMO_PAYMENT_ENABLED", "true").lower() == "true"
+DEMO_PAYMENT_ENABLED = flag("DEMO_PAYMENT_ENABLED", DEV)
 User = Annotated[dict, Depends(identity)]
 Admin = Annotated[dict, Depends(admin_only)]
 Key = Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=128)]
@@ -37,6 +49,9 @@ async def measure(request, call_next):
     try:
         response = await call_next(request)
         status = response.status_code
+        response.headers.update(SECURITY_HEADERS)
+        if request.url.path.startswith("/auth/"):
+            response.headers["Cache-Control"] = "no-store"
         return response
     finally:
         route = getattr(request.scope.get("route"), "path", "unmatched")
@@ -75,6 +90,8 @@ def health():
 
 @app.post("/auth/register", status_code=201)
 def register(credentials: Credentials, request: Request):
+    if not DEV:
+        raise HTTPException(404)
     rate_limit(request)
     digest = password_hash(credentials.password)
     with engine.begin() as db:
@@ -93,7 +110,7 @@ def login(credentials: Credentials, request: Request):
     with engine.connect() as db:
         user = sql(db, "SELECT * FROM users WHERE username = :name",
                    name=credentials.username).mappings().one_or_none()
-    if not user or not verify_password(credentials.password, user["password_hash"]):
+    if not verify_password(credentials.password, user["password_hash"] if user else None) or not user:
         raise HTTPException(401, "Invalid credentials")
     return {"access_token": token(user["id"], user["is_admin"])}
 
@@ -144,7 +161,7 @@ def render_seat_grid(grid):
             state = seat["state"]
             pressed = 'aria-pressed="false"' if state == "AVAILABLE" else ""
             fragments.append(
-                f'<button type="button" class="seat" style="grid-column:{column}" '
+                f'<button type="button" class="seat seat-column-{column}" '
                 f'data-seat="{seat["id"]}" data-label="{label}" data-state="{state}" '
                 f'aria-label="Seat {label}, {state.lower()}" {pressed}>'
                 f'{index + 1}</button>'
@@ -161,7 +178,7 @@ def hold(event_id: int, payload: Hold, user: User, key: Key, request: Request):
         raise HTTPException(422, "Duplicate seat IDs")
     status, body = orders.idempotent(
         user["id"], "hold", key, [event_id, seats],
-        lambda db: orders.hold(db, user["id"], event_id, seats),
+        lambda db: orders.hold(db, user["id"], event_id, seats, ip_key(request)),
     )
     return JSONResponse(dict(sorted(body.items())), status_code=status)
 

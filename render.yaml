@@ -8,6 +8,8 @@ services:
     healthCheckPath: /health
     dockerCommand: bash deploy/start-render.sh
     envVars:
+      - key: APP_ENV
+        value: production
       - key: DATABASE_URL
         sync: false
       - key: REDIS_URL

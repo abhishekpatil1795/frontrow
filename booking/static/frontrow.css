@@ -210,3 +210,12 @@ dialog::backdrop { background: #201b37a3 }
   .seat-stage { grid-template-columns: minmax(0,1fr) }
 }
 @media (max-width: 365px) { .choice-list,.films { grid-template-columns: 1fr } }
+
+.seat-column-2 { grid-column: 2 }
+.seat-column-3 { grid-column: 3 }
+.seat-column-4 { grid-column: 4 }
+.seat-column-5 { grid-column: 5 }
+.seat-column-7 { grid-column: 7 }
+.seat-column-8 { grid-column: 8 }
+.seat-column-9 { grid-column: 9 }
+.seat-column-10 { grid-column: 10 }

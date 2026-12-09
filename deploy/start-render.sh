@@ -2,10 +2,6 @@
 set -euo pipefail
 
 : "${DATABASE_URL:?Set DATABASE_URL to the Neon direct TLS connection string}"
-: "${JWT_SECRET:?Set JWT_SECRET}"
-: "${WEBHOOK_SECRET:?Set WEBHOOK_SECRET}"
-: "${PROVIDER_TOKEN:?Set PROVIDER_TOKEN}"
-: "${ADMIN_PASSWORD:?Set ADMIN_PASSWORD}"
 
 port=${PORT:-10000}
 mock_port=${MOCK_PROVIDER_PORT:-3101}
@@ -19,7 +15,7 @@ python -m booking.seed
 
 uvicorn booking.mock_provider:app --host 127.0.0.1 --port "$mock_port" &
 mock_pid=$!
-uvicorn booking.api:app --host 0.0.0.0 --port "$port" --backlog 2048 &
+uvicorn booking.api:app --host 0.0.0.0 --port "$port" --backlog 2048 --no-proxy-headers &
 api_pid=$!
 python -m booking.worker &
 worker_pid=$!
