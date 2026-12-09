@@ -2,11 +2,13 @@ import logging
 import os
 import time
 
-from booking import stripe_checkout
+from booking import catalog, stripe_checkout
 from booking.config import validate_secrets
 from booking.db import engine, rows, sql
 from booking.orders import database_time, lock_order, lock_seats, order_seats
 from booking.payment import acknowledge_refund, expire_locked, provider, resolve, stop_unpaid
+
+from booking.realtime import publish_seats
 
 log = logging.getLogger("booking.jobs")
 GRACE_MINUTES = int(os.getenv("RECONCILIATION_GRACE_MINUTES", "30"))
@@ -22,7 +24,8 @@ def expire_one():
             return False
         lock_seats(db, order["event_id"], order_seats(db, order))
         expire_locked(db, order, database_time(db))
-        return True
+    publish_seats(order["event_id"])
+    return True
 
 
 def claim_reconciliation():
@@ -57,7 +60,9 @@ def reconcile(order_id, refund_due, past_grace=False):
         result = provider("PUT", path)
     if result and result["status"] != "pending":
         with engine.begin() as db:
-            resolve(db, lock_order(db, order_id), result["status"])
+            order = lock_order(db, order_id)
+            resolve(db, order, result["status"])
+        publish_seats(order["event_id"])
     elif result and past_grace:
         stop_unpaid(order_id)
 
@@ -104,8 +109,12 @@ def main():
     validate_secrets()
     logging.basicConfig(level=logging.INFO)
     next_retention = 0
+    next_schedule = 0
     while True:
         try:
+            if time.monotonic() >= next_schedule:
+                catalog.ensure_schedule()
+                next_schedule = time.monotonic() + 3600
             if time.monotonic() >= next_retention:
                 retention()
                 next_retention = time.monotonic() + 3600

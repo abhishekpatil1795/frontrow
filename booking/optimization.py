@@ -43,18 +43,17 @@ def limit_otp(request, method):
         raise HTTPException(503, "Verification is temporarily unavailable.") from None
 
 
-def seat_layout(event_id, load):
-    key = f"booking:layout:{event_id}"
+def cached_json(key, seconds, load, *, cache_if=bool):
     try:
         data = redis.get(key)
         if data is not None:
             return json.loads(data)
     except (RedisError, ValueError):
         pass
-    layout = load()
-    try:
-        if layout:
-            redis.setex(key, 60, json.dumps(layout))
-    except RedisError:
-        pass
-    return layout
+    data = load()
+    if cache_if(data):
+        try:
+            redis.setex(key, seconds, json.dumps(data))
+        except RedisError:
+            pass
+    return data

@@ -18,7 +18,9 @@ let data;
 let method = "email";
 let challenge;
 let busy = false;
-let loadingGrid = false;
+let loadingGrid = false
+let seatStream
+let streamConnected = false;
 let renderGeneration = 0;
 let holdRequest;
 let selected = new Map();
@@ -58,7 +60,7 @@ function authNotice(message = "") {
   if (element) element.textContent = message;
 }
 
-async function api(path, {method = "GET", body, key} = {}) {
+async function api(path, {method = "GET", body, key, withHeaders = false} = {}) {
   const headers = new Headers();
   if (token) headers.set("Authorization", "Bearer " + token);
   if (key) headers.set("Idempotency-Key", key);
@@ -76,7 +78,7 @@ async function api(path, {method = "GET", body, key} = {}) {
     error.status = response.status;
     throw error;
   }
-  return value;
+  return withHeaders ? {value, headers: response.headers} : value;
 }
 
 function jwt() {
@@ -111,7 +113,7 @@ function setToken(next) {
     el("admin-dialog").close();
   }
   accountDisplay();
-  if (!token) renderSignIn();
+  if (!token) { closeSeatStream(); renderSignIn(); }
 }
 
 function renderSignIn() {
@@ -269,6 +271,7 @@ function renderFilms() {
 }
 
 function render() {
+  closeSeatStream();
   renderGeneration += 1;
   if (!data) return;
   const index = state.step;
@@ -363,6 +366,22 @@ function renderSeats(context) {
   });
   renderSelection(context);
   void refreshSeats();
+  openSeatStream(context.screening.event_id);
+}
+
+function closeSeatStream() {
+  seatStream?.close();
+  seatStream = null;
+  streamConnected = false;
+}
+
+function openSeatStream(eventId) {
+  if (!window.EventSource) return;
+  seatStream = new EventSource("/events/" + eventId + "/seats/stream");
+  const refresh = () => { streamConnected = true; void refreshSeats(); };
+  seatStream.addEventListener("ready", refresh);
+  seatStream.addEventListener("seats", refresh);
+  seatStream.onerror = () => { streamConnected = false; };
 }
 
 function renderSelection(context) {
@@ -509,7 +528,7 @@ function renderReceipt() {
 async function refreshReceipt() {
   if (state.step !== 9 || !state.receipt || !token) return;
   const id = state.receipt;
-  const lookup = (await api("/orders")).find(row => row.id === id);
+  const lookup = await api("/orders/" + id);
   if (state.step !== 9 || state.receipt !== id) return;
   if (lookup) {
     const previous = receipts.get(id);
@@ -567,22 +586,37 @@ async function loadCatalog() {
   }
 }
 
-async function showOrders() {
+async function appendOrders(cursor = "") {
+  const list = el("order-list");
+  const nextButton = el("more-bookings");
+  nextButton.hidden = true;
+  try {
+    const query = cursor ? "?cursor=" + encodeURIComponent(cursor) : "";
+    const {value: orders, headers} = await api("/orders" + query, {withHeaders: true});
+    if (!cursor) list.replaceChildren();
+    list.insertAdjacentHTML("beforeend", orders.map(order => `<div class="order">
+      <div class="order-top"><strong>${escape(titleFor(order.event_id))}</strong>
+        <span class="order-state" data-status="${escape(order.status)}">${escape(orderNames[order.status] || order.status)}</span></div>
+      <small>${order.seat_ids.map(seatLabel).join(", ")} · ${rupees(order.total_paise)}</small></div>`).join(""));
+    if (!cursor && !orders.length) list.textContent = "You don’t have any bookings yet.";
+    const next = headers.get("X-Next-Cursor");
+    nextButton.hidden = !next;
+    nextButton.onclick = () => appendOrders(next);
+  } catch (error) { list.textContent = error.message; }
+}
+
+function showOrders() {
   el("orders-dialog").showModal();
   el("order-list").textContent = "Loading bookings…";
-  try {
-    const orders = await api("/orders");
-    el("order-list").innerHTML = orders.length ? orders.map(order => `<div class="order">
-      <div class="order-top"><strong>${escape(order.title || titleFor(order.event_id))}</strong>
-        <span class="order-state" data-status="${escape(order.status)}">${escape(orderNames[order.status] || order.status)}</span></div>
-      <small>${order.seat_ids.map(seatLabel).join(", ")} · ${rupees(order.total_paise)}</small></div>`).join("") :
-      "<p>You don’t have any bookings yet.</p>";
-  } catch (error) { el("order-list").textContent = error.message; }
+  void appendOrders();
 }
 
 async function admin(path) {
   try {
     const data = await api(path);
+    const next = el("more-admin");
+    next.hidden = !data?.next_cursor;
+    next.onclick = () => admin("/admin/stats?cursor=" + encodeURIComponent(data.next_cursor));
     el("admin-output").textContent = typeof data === "string" ?
       data.split("\n").filter(l => l.startsWith("booking_http_duration_seconds")).join("\n") : JSON.stringify(data, null, 2);
   } catch (error) { el("admin-output").textContent = error.message; }
@@ -614,7 +648,7 @@ async function start() {
     el("identity-form").innerHTML = '<h2>Sign in</h2><p>Frontrow could not load sign-in options.</p><button type="button" class="subtle" id="retry-start">Retry</button>';
     el("retry-start").onclick = start;
   }
-  setInterval(refreshSeats, 5500);
+  setInterval(() => { if (!streamConnected) void refreshSeats(); }, 5500);
   setInterval(countdown, 1000);
   setInterval(() => { if (!document.hidden) void refreshReceipt().catch(() => {}); }, 2500);
 }

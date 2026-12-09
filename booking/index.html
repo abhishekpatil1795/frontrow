@@ -45,11 +45,13 @@
   <dialog id="orders-dialog" aria-labelledby="orders-title">
     <div class="dialog-head"><h2 id="orders-title">My bookings</h2><button class="icon-button" data-close type="button" aria-label="Close bookings">×</button></div>
     <div id="order-list" class="order-list"></div>
+    <button id="more-bookings" type="button" class="subtle" hidden>More bookings</button>
   </dialog>
   <dialog id="admin-dialog" aria-labelledby="admin-title">
     <div class="dialog-head"><h2 id="admin-title">Admin</h2><button class="icon-button" data-close type="button" aria-label="Close admin">×</button></div>
     <div class="dialog-actions"><button id="admin-stats" type="button" class="subtle">Bookings and failures</button><button id="admin-metrics" type="button" class="quiet">Latency metrics</button></div>
     <pre id="admin-output" aria-live="polite"></pre>
+    <button id="more-admin" type="button" class="subtle" hidden>Older orders</button>
   </dialog>
 </body>
 </html>

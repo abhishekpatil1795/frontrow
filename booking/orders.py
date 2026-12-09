@@ -213,12 +213,15 @@ def cancel(db, user_id, order_id):
     return 200, {"status": "EXPIRED"}
 
 
-def history(db, user_id):
+def history(db, user_id, *, before=None, before_id=None, order_id=None, limit=50):
     return rows(db, """
         SELECT o.id, o.event_id, o.created_at, o.expires_at, o.meal, o.total_paise, o.checkout_started_at, o.refund_due, e.name AS title,
             CASE WHEN o.status = 'PENDING_PAYMENT' AND o.expires_at <= clock_timestamp()
                 THEN 'EXPIRED' ELSE o.status END AS status,
             array_agg(os.seat_id ORDER BY os.seat_id) AS seat_ids
         FROM orders o JOIN order_seats os ON os.order_id = o.id JOIN events e ON e.id = o.event_id
-        WHERE o.user_id = :user GROUP BY o.id, e.name ORDER BY o.created_at DESC
-    """, user=user_id)
+        WHERE o.user_id = :user
+          AND (CAST(:order_id AS uuid) IS NULL OR o.id=:order_id)
+          AND (CAST(:before AS timestamptz) IS NULL OR (o.created_at,o.id) < (:before,:before_id))
+        GROUP BY o.id, e.name ORDER BY o.created_at DESC, o.id DESC LIMIT :limit
+    """, user=user_id, before=before, before_id=before_id, order_id=order_id, limit=limit)

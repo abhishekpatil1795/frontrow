@@ -1,5 +1,6 @@
 x-booking: &booking
   image: ticket-booking:local
+  init: true
   build: .
   environment: &booking-env
     APP_ENV: dev

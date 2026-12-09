@@ -1,6 +1,10 @@
-from fastapi import APIRouter
+import hashlib
+import json
+
+from fastapi import APIRouter, Request, Response
 
 from booking.db import engine, rows, sql
+from booking.optimization import cached_json
 
 router = APIRouter()
 MEALS = {"none": 0, "popcorn": 14900, "combo": 24900}
@@ -74,9 +78,7 @@ def ensure_schedule():
         """, **params)
 
 
-@router.get("/catalog")
-def catalog():
-    ensure_schedule()
+def read_catalog():
     with engine.connect() as db:
         return {
             "venues": [dict(x) for x in rows(db, "SELECT * FROM venues ORDER BY city, name")],
@@ -90,3 +92,16 @@ def catalog():
             """)],
             "meals": MEALS,
         }
+
+
+
+@router.get("/catalog")
+def catalog(request: Request):
+    data = cached_json("booking:catalog:v1", 45, read_catalog, cache_if=lambda item: bool(item["screenings"]))
+    payload = json.dumps(data, separators=(",", ":"), sort_keys=True).encode()
+    tag = '"' + hashlib.sha256(payload).hexdigest() + '"'
+    headers = {"ETag": tag, "Cache-Control": "public, max-age=0, must-revalidate"}
+    validators = request.headers.get("If-None-Match", "").split(",")
+    if any(value.strip().removeprefix("W/") in {"*", tag} for value in validators):
+        return Response(status_code=304, headers=headers)
+    return Response(payload, media_type="application/json", headers=headers)

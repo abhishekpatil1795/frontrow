@@ -9,6 +9,7 @@ from pydantic import BaseModel
 
 from booking.config import secret
 from booking.db import engine, sql
+from booking.realtime import publish_seats
 from booking.orders import (MAX_EVENT_SEATS, database_time, event_seat_count, lock_order, lock_seats,
                             notify, order_seats, release)
 
@@ -126,6 +127,8 @@ def webhook(event):
         """, event=event.event_id, id=event.order_id, status=event.status)
         if inserted.rowcount:
             resolve(db, order, event.status)
+    if inserted.rowcount and event.status != "pending":
+        publish_seats(order["event_id"])
     return True
 
 

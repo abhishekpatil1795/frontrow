@@ -11,6 +11,7 @@ import httpx
 from booking.db import engine, sql
 from booking.orders import lock_order
 from booking.payment import acknowledge_refund, resolve, stop_unpaid
+from booking.realtime import publish_seats
 
 KEY = os.getenv("STRIPE_SECRET_KEY")
 WEBHOOK_SECRET = os.getenv("STRIPE_WEBHOOK_SECRET")
@@ -122,6 +123,8 @@ def apply_session(session, outcome, event_id=None):
             sql(db, "UPDATE orders SET gateway_session=:session_id WHERE id=:id",
                 session_id=session_id, id=order_id)
         resolve(db, order, outcome)
+    if outcome != "pending":
+        publish_seats(order["event_id"])
     return True
 
 

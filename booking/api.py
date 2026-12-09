@@ -6,18 +6,18 @@ from pathlib import Path
 from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from prometheus_client import CONTENT_TYPE_LATEST, Histogram, generate_latest
 from pydantic import BaseModel, Field, ValidationError
 
-from booking import catalog, orders, stripe_checkout, wizard_auth
+from booking import catalog, orders, pagination, realtime, stripe_checkout, wizard_auth
 from booking.auth import admin_only, identity, password_hash, token, verify_password
 from booking.config import DEV, flag, validate_secrets
 from booking.db import engine, rows, sql
-from booking.optimization import rate_limit, seat_layout
+from booking.optimization import cached_json, rate_limit
 from booking.payment import ProviderEvent, provider, signature, webhook
 from booking.security import SECURITY_HEADERS, ip_key
 
@@ -32,6 +32,7 @@ app = FastAPI(title="Frontrow booking", lifespan=lifespan,
               docs_url="/docs" if docs else None, redoc_url="/redoc" if docs else None,
               openapi_url="/openapi.json" if docs else None)
 app.include_router(catalog.router)
+app.include_router(realtime.router)
 app.include_router(wizard_auth.router)
 STATIC = Path(__file__).with_name("static")
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
@@ -121,31 +122,30 @@ def events():
         return [dict(r) for r in rows(db, "SELECT id, name FROM events ORDER BY id")]
 
 
-@app.get("/events/{event_id}/seats")
-def seats(event_id: int, request: Request):
+def read_seats(event_id):
     with engine.connect() as db:
-        def load():
-            return sql(db, "SELECT id FROM seats WHERE event_id = :event ORDER BY id",
-                       event=event_id).scalars().all()
-
-        layout = seat_layout(event_id, load)
         states = rows(db, """
             WITH db_time AS MATERIALIZED (SELECT clock_timestamp() AS now)
-            SELECT s.id, CASE WHEN c.seat_id IS NOT NULL THEN 'BOOKED'
-                       ELSE 'HELD' END AS state,
-                   CASE WHEN c.seat_id IS NULL THEN s.expires_at END AS expires_at
+            SELECT s.id, CASE
+                       WHEN c.seat_id IS NOT NULL THEN 'BOOKED'
+                       WHEN s.expires_at > db_time.now THEN 'HELD'
+                       ELSE 'AVAILABLE' END AS state,
+                   CASE WHEN c.seat_id IS NULL AND s.expires_at > db_time.now THEN s.expires_at END AS expires_at
             FROM seats s CROSS JOIN db_time
             LEFT JOIN confirmed_seats c ON (c.event_id, c.seat_id) = (s.event_id, s.id)
-            WHERE s.event_id = :event AND (c.seat_id IS NOT NULL OR s.expires_at > db_time.now)
+            WHERE s.event_id = :event ORDER BY s.id
         """, event=event_id)
-    dynamic = {r["id"]: dict(r) for r in states}
-    grid = [dynamic.get(i, {"id": i, "state": "AVAILABLE", "expires_at": None}) for i in layout]
+    return [{**seat, "expires_at": seat["expires_at"].isoformat() if seat["expires_at"] else None}
+            for seat in states]
+
+
+@app.get("/events/{event_id}/seats")
+def seats(event_id: int, request: Request):
+    grid = cached_json(realtime.seat_key(event_id), 1, lambda: read_seats(event_id))
+    headers = {"Vary": "HX-Request", "Cache-Control": "no-store"}
     if request.headers.get("HX-Request") == "true":
-        return HTMLResponse(render_seat_grid(grid), headers={"Vary": "HX-Request"})
-    return JSONResponse([
-        {**seat, "expires_at": seat["expires_at"].isoformat() if seat["expires_at"] else None}
-        for seat in grid
-    ], headers={"Vary": "HX-Request"})
+        return HTMLResponse(render_seat_grid(grid), headers=headers)
+    return JSONResponse(grid, headers=headers)
 
 
 def render_seat_grid(grid):
@@ -180,6 +180,8 @@ def hold(event_id: int, payload: Hold, user: User, key: Key, request: Request):
         user["id"], "hold", key, [event_id, seats],
         lambda db: orders.hold(db, user["id"], event_id, seats, ip_key(request)),
     )
+    if status == 201:
+        realtime.publish_seats(event_id)
     return JSONResponse(dict(sorted(body.items())), status_code=status)
 
 
@@ -247,13 +249,31 @@ def cancel(order_id: UUID, user: User, request: Request):
     rate_limit(request, user["id"])
     with engine.begin() as db:
         status, body = orders.cancel(db, user["id"], order_id)
+        event = sql(db, "SELECT event_id FROM orders WHERE id=:id", id=order_id).scalar_one() if status == 200 else None
+    if event is not None:
+        realtime.publish_seats(event)
     return JSONResponse(dict(sorted(body.items())), status_code=status)
 
 
 @app.get("/orders")
-def history(user: User):
+def history(user: User, response: Response, cursor: str | None = Query(None, max_length=128),
+            limit: int = Query(25, ge=1, le=50)):
+    before = pagination.decode_cursor(cursor)
     with engine.connect() as db:
-        return [dict(r) for r in orders.history(db, user["id"])]
+        records = orders.history(db, user["id"], limit=limit + 1, **before)
+    items, next_cursor = pagination.page(records, limit)
+    if next_cursor:
+        response.headers["X-Next-Cursor"] = next_cursor
+    return [dict(r) for r in items]
+
+
+@app.get("/orders/{order_id}")
+def order_detail(order_id: UUID, user: User):
+    with engine.connect() as db:
+        record = orders.history(db, user["id"], order_id=order_id, limit=1)
+    if not record:
+        raise HTTPException(404, "Order not found")
+    return dict(record[0])
 
 
 @app.post("/webhooks/payment", status_code=204)
@@ -271,21 +291,26 @@ async def callback(request: Request, x_signature: Annotated[str, Header()] = "")
 
 
 @app.get("/admin/stats")
-def stats(_: Admin):
+def stats(_: Admin, cursor: str | None = Query(None, max_length=128),
+          limit: int = Query(25, ge=1, le=50)):
+    before = pagination.decode_cursor(cursor)
     with engine.connect() as db:
         totals = rows(db, """
             SELECT kind AS status, count(*) AS count FROM notifications GROUP BY kind ORDER BY kind
         """)
         recent = rows(db, """
             SELECT id, event_id, user_id, status, refund_due, created_at FROM orders
-            WHERE status <> 'PENDING_PAYMENT' ORDER BY created_at DESC LIMIT 50
-        """)
+            WHERE status <> 'PENDING_PAYMENT'
+              AND (CAST(:before AS timestamptz) IS NULL OR (created_at,id) < (:before,:before_id))
+            ORDER BY created_at DESC, id DESC LIMIT :limit
+        """, limit=limit+1, **before)
         expiries = sql(db, """
             SELECT count(*) FROM orders o JOIN notifications n ON n.order_id = o.id
             WHERE n.kind = 'EXPIRED' AND o.cancelled_at IS NULL AND o.expires_at <= n.created_at
         """).scalar_one()
+    items, next_cursor = pagination.page(recent, limit)
     return {"transitions": [dict(r) for r in totals], "hold_expiries": expiries,
-            "recent_orders": [dict(r) for r in recent]}
+            "recent_orders": [dict(r) for r in items], "next_cursor": next_cursor}
 
 
 @app.get("/metrics")
