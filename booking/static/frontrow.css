@@ -247,3 +247,20 @@ dialog::backdrop { background: #201b37a3 }
 #admin-output:has(.receipt) { white-space: normal; font-family: inherit }
 #admin-editor { display: grid; gap: 10px; margin-top: 10px }
 #admin-editor label { display: grid; gap: 4px; font-size: .83rem }
+
+#tour { margin-bottom: 24px }
+.tour-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px }
+.tour-bar h2 { margin: 0 }
+#tour .preview-frame { margin: 12px 0; background: #0b0911 }
+#tour canvas { touch-action: none; cursor: grab }
+#tour canvas:active { cursor: grabbing }
+#tour .preview-caption { pointer-events: none; background: #080911df; border: 1px solid #ffffff38 }
+#tour p { font-size: .86rem; margin: 10px 0 }
+#lights[aria-pressed=true] { background: #242136; color: white }
+#tour-modal { width: min(96vw, 1440px); max-width: none; max-height: 96dvh; padding: 16px }
+#tour-modal::backdrop { background: #060610ee }
+#tour-modal #tour { margin: 0 }
+#tour-modal canvas { height: min(65dvh, 70vw); aspect-ratio: auto }
+@media (min-width: 900px) {
+  .seat-stage .summary { position: sticky; top: 16px }
+}

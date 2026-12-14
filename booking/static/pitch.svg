@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 768 512">
+  <defs>
+    <pattern id="grass" width="128" height="512" patternUnits="userSpaceOnUse">
+      <rect width="128" height="512" fill="#087359"/><rect width="64" height="512" fill="#118360"/>
+    </pattern>
+    <radialGradient id="shade"><stop stop-color="#051427" stop-opacity="0"/><stop offset="1" stop-color="#051427" stop-opacity=".65"/></radialGradient>
+  </defs>
+  <path fill="url(#grass)" d="M0 0H768V512H0z"/>
+  <g fill="none" stroke="#c6ffcf" stroke-width="4">
+    <path d="M35 40H733V472H35Z M384 40V472 M35 136H156V376H35 M733 136H612V376H733"/>
+    <circle cx="384" cy="256" r="80"/>
+  </g>
+  <path fill="url(#shade)" d="M0 0H768V512H0z"/>
+  <g transform="translate(384 256)">
+    <circle r="54" fill="#072942" opacity=".45" cy="10"/>
+    <circle r="54" fill="#fff9eb"/>
+    <path fill="#152340" d="M0-22 22-7 14 18H-14L-22-7Z M-22-49Q0-60 22-49L0-39Z M-50-20-38 0-50 20Q-58 0-50-20 M50-20 38 0 50 20Q58 0 50-20 M-36 40-19 33-12 53Z M36 40 19 33 12 53Z"/>
+  </g>
+</svg>

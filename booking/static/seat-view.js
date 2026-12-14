@@ -1,93 +1,213 @@
-/* Perspective projection of an illustrative six-row auditorium. */
+// All dimensions are illustrative. Labels and availability come from the live grid.
 function seatView(canvas, rows = 6, columns = 8, mode = "cinema") {
   const ctx = canvas.getContext("2d");
-  const width = 640;
-  const height = 395;
-  canvas.width = width;
-  canvas.height = height;
+  if (!ctx) return null;
+  const stadium = mode === "stadium";
   const reduced = matchMedia("(prefers-reduced-motion: reduce)");
-  let camera = [0, 3.25, 16];
-  let frame = 0;
-  const rowHeight = row => row * .21;
-  const seatX = col => (col - (columns - 1) / 2) * 1.04 + (col < columns / 2 ? -.38 : .38);
+  const span = columns / 2 + 1.8;
+  const end = rows * 1.35 + 5;
+  const rise = stadium ? .55 : .32;
+  const center = [0, stadium ? -1 : 2.65, stadium ? -14 : 0];
+  const overview = [0, rows * rise + columns * .81, end + columns * .49, 0, 1, 5 + rows * .7];
+  let camera = overview.slice(), pan = 0, tilt = 0, dark = false;
+  let frame, drag, focus, seats = [], hits = [], hover;
+  const clamp = (n, limit) => Math.max(-limit, Math.min(n, limit));
 
   function paint() {
-    if (!ctx) return;
-    const [cx, cy, cz] = camera;
-    function point([x, y, z]) {
-      const depth = Math.max(.03, cz - z);
-      return [width / 2 + (x - cx) * 315 / depth,
-        height * .43 - (y - cy) * 315 / depth];
+    const w = canvas.width, h = canvas.height;
+    const [x,y,z,tx,ty,tz] = camera;
+    const yaw = Math.atan2(tx-x,z-tz) + pan;
+    const pitch = Math.atan2(ty-y, Math.hypot(tx-x,z-tz)) + tilt;
+    const sy = Math.sin(yaw), cy = Math.cos(yaw);
+    const sp = Math.sin(pitch), cp = Math.cos(pitch);
+    const lens = Math.min(w * .72,h * 1.22);
+    function project(a,b,c) {
+      const ahead = (a-x)*sy + (z-c)*cy;
+      const depth = ahead*cp + (b-y)*sp;
+      if (depth < .12) return null;
+      return [w/2 + lens*((a-x)*cy - (z-c)*sy)/depth,
+        h/2 - lens*((b-y)*cp - ahead*sp)/depth];
     }
-    function surface(vertices, color, edge) {
-      const points = vertices.map(point);
+    function polygon(color, ...points) {
+      const path = points.map(p => project(...p));
+      if (path.includes(null)) return;
       ctx.beginPath();
-      points.forEach(([x, y], i) => i ? ctx.lineTo(x, y) : ctx.moveTo(x, y));
+      for (const p of path) ctx.lineTo(...p);
       ctx.closePath();
       ctx.fillStyle = color;
       ctx.fill();
-      if (edge) {
-        ctx.strokeStyle = edge;
-        ctx.lineWidth = 1.4;
-        ctx.stroke();
-      }
     }
-    const dark = ctx.createLinearGradient(0, 0, 0, height);
-    dark.addColorStop(0, "#17102f");
-    dark.addColorStop(1, "#30235c");
-    ctx.fillStyle = dark;
-    ctx.fillRect(0, 0, width, height);
-    if (mode === "stadium") {
-      surface([[-6.3, 0, 0], [6.3, 0, 0], [6.3, 8, 0], [-6.3, 8, 0]], "#102b31");
-      surface([[-5.3, .8, .1], [5.3, .8, .1], [5.3, 5.7, .1], [-5.3, 5.7, .1]], "#287b62", "#77d5a8");
-      surface([[-4.7, 1.2, .14], [4.7, 1.2, .14], [4.7, 5.3, .14], [-4.7, 5.3, .14]], "#3ba171", "#b6f4d0");
-      surface([[-.06, 1.2, .18], [.06, 1.2, .18], [.06, 5.3, .18], [-.06, 5.3, .18]], "#b6f4d0");
-      surface([[-4.7, 3.25, .19], [4.7, 3.25, .19], [4.7, 3.35, .19], [-4.7, 3.35, .19]], "#b6f4d0");
+    function floor(color,l,r,b,f,n) {
+      polygon(color,[l,b,f],[r,b,f],[r,b,n],[l,b,n]);
+    }
+    function panel(color,l,r,b,t,d) {
+      polygon(color,[l,b,d],[r,b,d],[r,t,d],[l,t,d]);
+    }
+    function gradient(top,bottom,a,b) {
+      const g = ctx.createLinearGradient(0,a,0,b);
+      g.addColorStop(0,top);
+      g.addColorStop(1,bottom);
+      return g;
+    }
+    ctx.fillStyle = gradient(stadium ? "#102248" : "#17131e","#05060d",0,h);
+    ctx.fillRect(0,0,w,h);
+    if (stadium) {
+      for (let tier=0;tier<16;tier++) {
+        panel(tier%4 ? "#314060" : "#8295ac",-38,38,tier*.53,tier*.53+.5,-33);
+      }
+      for (let i=0;i<12;i++) floor(i%2 ? "#22855a" : "#299462",i*4-24,i*4-20,-1,-29,1);
+      for (const a of [-23,0,23]) floor("#fff",a-.06,a+.06,-.99,-28,0);
+      for (const d of [-28,0]) floor("#fff",-23,23,-.99,d,d+.12);
+      for (let i=0;i<48;i++) {
+        const arc = (j,r) => [r*Math.cos(j*Math.PI/24),-.98,r*Math.sin(j*Math.PI/24)-14];
+        polygon("#fff",arc(i,4),arc(i+1,4),arc(i+1,4.15),arc(i,4.15));
+      }
+      for (const side of [-1,1]) {
+        floor("#fff",side*16,side*16+.12,-.98,-22,-6);
+        for (const d of [-22,-6]) floor("#fff",side*16,side*23,-.98,d,d+.12);
+      }
     } else {
-      surface([[-5.9, 0, 0], [5.9, 0, 0], [5.9, 7, 0], [-5.9, 7, 0]], "#1e153e");
+      const s = span*.82;
+      panel("#090811",-span,span,0,8,0);
+      panel(mode === "stage" ? "#972b49" : "#fff0d4",-s,s,1,1+s*.83,.05);
+      if (dark && mode !== "stage") {
+        const p = project(...center);
+        if (p) {
+          ctx.textAlign = "center";
+          ctx.fillStyle = "#281732";
+          ctx.font = "bold " + Math.round(lens*s/z*.22) + "px sans-serif";
+          ctx.fillText("F R O N T R O W",...p);
+        }
+      }
+      for (const side of [-span,span]) {
+        for (let i=0;i<Math.ceil(z-1);i+=2) {
+          const d = Math.min(i+1.95,z-.6);
+          polygon("#41303a",[side,0,i],[side,8,i],[side,8,d],[side,0,d]);
+          polygon("#936c54",[side,4,i+.9],[side,7,i+.2],[side,7,d]);
+          polygon("#ffd89d",[side,4,i+.72],[side,4.22,i+.72],[side,4.22,i+1.12],[side,4,i+1.12]);
+        }
+      }
     }
-    if (mode !== "stadium") surface([[-5.5, .75, .05], [5.5, .75, .05], [5.5, 5.45, .05], [-5.5, 5.45, .05]], "#6758b6");
-    const screen = ctx.createLinearGradient(0, 20, width, height);
-    screen.addColorStop(0, "#bcaffb");
-    screen.addColorStop(.55, "#efe6ff");
-    screen.addColorStop(1, "#8e86f5");
-    if (mode !== "stadium") surface([[-5.15, 1.03, .08], [5.15, 1.03, .08], [5.15, 5.17, .08], [-5.15, 5.17, .08]], screen);
-    surface([[-5.6, 0, .11], [5.6, 0, .11], [5.6, 0, 2], [-5.6, 0, 2]], "#332952", "#493e77");
-    surface([[-.58, .03, 2.02], [.58, .03, 2.02], [.58, 1.05, 11.2], [-.58, 1.05, 11.2]], "#3e3068");
-    for (let row = 0; row < rows; row++) {
-      const z = 3 + row * 1.48;
-      if (cz - z < 1.05) continue;
-      const y = rowHeight(row);
-      surface([[-5.65, y, z-.7], [5.65, y, z-.7], [5.65, y, z+.62], [-5.65, y, z+.62]], "#211b39");
-      for (let col = 0; col < columns; col++) {
-        const x = seatX(col);
-        surface([[x-.37,y+.19,z+.14],[x+.37,y+.19,z+.14],[x+.41,y+.94,z],[x-.41,y+.94,z]],
-          row % 2 ? "#4c3280" : "#3d2d6a", "#8972c4");
-        surface([[x-.37,y+.19,z+.14],[x+.37,y+.19,z+.14],[x+.37,y+.19,z+.52],[x-.37,y+.19,z+.52]],
-          "#5b4195");
+    hits = [];
+    for (let row=0;row<rows;row++) {
+      const b = row*rise, d = 5 + row*1.35;
+      if (d > z+.1) continue;
+      floor("#241e2a",-span,span,b,d-.92,d+.43);
+      panel("#493745",-span,span,b-rise,b,d-.92);
+      for (const side of [-1,1]) floor("#fcbe70",side*(span-1.1),side*(span-.3),b,d-.9,d-.84);
+      for (const seat of seats) {
+        if (seat.row !== row || d >= z-.45) continue;
+        const a = seat.x;
+        const top = project(a,b+1.13,d+.25), base = project(a,b+.13,d+.25);
+        const left = project(a-.45,b+.6,d+.25), right = project(a+.45,b+.6,d+.25);
+        if (!top || !base || !left || !right) continue;
+        const width = Math.abs(right[0]-left[0]), height = base[1]-top[1];
+        if (height <= 0 || width < 1) continue;
+        const u = top[0]-width/2, v = top[1];
+        const highlight = seat.selected || hover === seat.label;
+        const colors = seat.state === "BOOKED" ? ["#636375","#232332"] :
+          seat.state === "HELD" ? ["#ffbe51","#955313"] :
+          highlight ? ["#72ffe1","#008371"] : stadium ? ["#65a8fa","#14367d"] : ["#d36b69","#57182a"];
+        const box = (l,t,bw,bh,color) => {
+          ctx.fillStyle = color;
+          ctx.beginPath();
+          ctx.roundRect(u+l*width,v+t*height,bw*width,bh*height,width*.09);
+          ctx.fill();
+        };
+        box(0,.42,1,.6,"#120f19");
+        box(.05,0,.9,.92,gradient(...colors,v,v+height*.7));
+        box(.12,.08,.76,.22,"#ffffff21");
+        box(.09,.36,.82,.5,"#18092144");
+        for (const offset of [0,.87]) box(offset,.48,.13,.42,"#211726");
+        if (width > 19 || highlight) {
+          ctx.fillStyle = "#fff";
+          ctx.textAlign = "center";
+          ctx.font = "600 " + Math.max(8,width*.29) + "px sans-serif";
+          ctx.fillText(seat.label,top[0],v+height*.68);
+        }
+        hits.push({u,v,width,height,seat});
       }
-      for (const x of [-.66, .66]) {
-        const [px, py] = point([x, y+.04, z+.4]);
-        ctx.fillStyle = "#ffc97d";
-        ctx.fillRect(px-2, py-1, 4, 2);
-      }
+    }
+    if (dark) {
+      const glow = ctx.createRadialGradient(w/2,h/2,0,w/2,h/2,w*.56);
+      glow.addColorStop(0,"#07051a22");
+      glow.addColorStop(1,"#040311ea");
+      ctx.fillStyle = glow;
+      ctx.fillRect(0,0,w,h);
     }
   }
-  paint();
-  return id => {
-    const row = Math.floor((id - 1) / columns);
-    const col = (id - 1) % columns;
-    const before = camera;
-    const target = [seatX(col), 1.93 + rowHeight(row), 6.7 + row * 1.48];
-    const start = performance.now();
+
+  function move(label) {
+    const seat = seats.find(s => s.label === label);
+    focus = seat?.label;
+    hover = null;
+    const target = seat ? [seat.x,seat.row*rise+1.38,5+seat.row*1.35,...center] : overview;
+    const from = camera, start = performance.now(), dx = pan, dy = tilt;
     cancelAnimationFrame(frame);
-    function move(now) {
-      const t = reduced.matches ? 1 : Math.min((now - start) / 580, 1);
-      const ease = 1 - (1 - t) ** 3;
-      camera = before.map((value, i) => value + (target[i] - value) * ease);
+    function animate(now) {
+      const t = reduced.matches ? 1 : Math.min(1,Math.max(0,(now-start)/950));
+      const k = t*t*(3-2*t);
+      camera = target.map((v,i) => from[i]+(v-from[i])*k);
+      camera[1] += Math.sin(k*Math.PI)*1.5;
+      pan = dx*(1-k);
+      tilt = dy*(1-k);
       paint();
-      if (t < 1 && canvas.isConnected) frame = requestAnimationFrame(move);
+      if (t<1) frame = requestAnimationFrame(animate);
     }
-    frame = requestAnimationFrame(move);
+    animate(start);
+  }
+  function pick(e) {
+    const rect = canvas.getBoundingClientRect();
+    const x = (e.clientX-rect.left)*canvas.width/rect.width;
+    const y = (e.clientY-rect.top)*canvas.height/rect.height;
+    return hits.findLast(h => x>=h.u && x<=h.u+h.width && y>=h.v && y<=h.v+h.height)?.seat;
+  }
+  canvas.onpointerdown = e => {
+    if (!e.isPrimary || e.button !== 0) return;
+    canvas.setPointerCapture(e.pointerId);
+    drag = {x:e.clientX,y:e.clientY,pan,tilt};
+  };
+  canvas.onpointermove = e => {
+    if (!drag) {
+      const label = pick(e)?.label;
+      if (hover !== label) { hover = label; paint(); }
+      return;
+    }
+    const dx = e.clientX-drag.x, dy = e.clientY-drag.y;
+    if (Math.hypot(dx,dy)<5 && !drag.moved) return;
+    drag.moved = true;
+    cancelAnimationFrame(frame);
+    pan = clamp(drag.pan-dx*.005,focus ? 1 : .44);
+    tilt = clamp(drag.tilt+dy*.004,.42);
+    paint();
+  };
+  canvas.onpointercancel = () => { drag = null; };
+  canvas.onpointerleave = () => { hover = null; paint(); };
+  canvas.onpointerup = e => {
+    const tap = drag && !drag.moved;
+    drag = null;
+    if (tap) pick(e)?.button.click();
+  };
+  const resize = new ResizeObserver(() => {
+    const ratio = Math.min(devicePixelRatio,2);
+    canvas.width = Math.round(canvas.clientWidth*ratio);
+    canvas.height = Math.round(canvas.clientHeight*ratio);
+    paint();
+  });
+  resize.observe(canvas);
+  return {
+    move,
+    lights(off) { dark = off; paint(); },
+    sync(grid) {
+      seats = Array.from(grid.querySelectorAll("[data-seat]"), button => {
+        const {label,state} = button.dataset;
+        const col = Number(label.slice(1))-1;
+        return {button,label,state,row:label.charCodeAt(0)-65,
+          x:col-(columns-1)/2+(col<columns/2 ? -.32 : .32),
+          selected:button.getAttribute("aria-pressed")==="true"};
+      });
+      paint();
+    },
+    destroy() { resize.disconnect(); cancelAnimationFrame(frame); }
   };
 }

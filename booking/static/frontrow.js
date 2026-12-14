@@ -264,16 +264,16 @@ function renderFilms() {
   const ids = new Set(matching(1).map(s => s.title_id));
   const formatIds = new Set(matching(1).filter(show => !filmFormat || show.format === filmFormat).map(show => show.title_id));
   const cards = data.titles.filter(t => ids.has(t.id) && formatIds.has(t.id) &&
-    (filmFilter === "all" || t.kind === filmFilter || t.category === filmFilter) && (t.name + " " + t.genre).toLowerCase().includes(filmQuery.toLowerCase()));
+    (filmFilter === "all" || (t.kind === filmFilter && t.category !== "SPORTS") || t.category === filmFilter) && (t.name + " " + t.genre).toLowerCase().includes(filmQuery.toLowerCase()));
   el("step").innerHTML = `<div class="card journey-card">${heading("What are you watching?", state.city + " · Sample listings for the next seven days")}
-    <div class="filters" aria-label="Show category">${[["all","All"],["MOVIE","Movies"],["LIVE","Live shows"]]
+    <div class="filters" aria-label="Show category">${[["all","All"],["MOVIE","Movies"],["LIVE","Live shows"],["SPORTS","Football"]]
       .map(([id, label]) => `<button type="button" class="subtle" data-filter="${id}" aria-pressed="${filmFilter === id}">${label}</button>`).join("")}</div>
     <form id="film-search" class="actions-row"><label>Title or genre <input name="search" type="search" value="${escape(filmQuery)}"></label>
       <label>Format <select name="format">${["","2D","3D","LIVE"].map(format => `<option value="${format}" ${format === filmFormat ? "selected" : ""}>${format || "All formats"}</option>`).join("")}</select></label>
       <button class="subtle">Search</button>
     </form>
     <div class="films">${cards.map(t => `<button type="button" class="film-card" data-value="${escape(t.id)}">
-      <img src="/static/${encodeURIComponent(t.id)}.webp" alt="" width="768" height="512">
+      <img src="/static/${t.category === "SPORTS" ? "pitch.svg" : encodeURIComponent(t.id) + ".webp"}" alt="" width="768" height="512">
       <div><strong>${escape(t.name)}</strong><small>${escape(t.genre)} · ${t.duration_minutes} min</small>
       <p>${escape(t.description)}</p></div></button>`).join("")}</div>
     ${cards.length ? "" : "<p>No titles are listed in this category.</p>"}</div>`;
@@ -328,22 +328,38 @@ function showLine(context) {
   return [context.title.name, context.venue.district, dateLabel(state.date), timeLabel(state.time), state.format].join(" · ");
 }
 
+let viewer;
 function renderSeats(context) {
+  const sports = context.title.category === "SPORTS";
+  const mode = sports ? "stadium" : state.format === "LIVE" ? "stage" : "cinema";
+  const destination = sports ? "Pitch" : mode === "stage" ? "Stage" : "Screen";
   el("step").innerHTML = `${heading("Choose your seats", showLine(context))}
     <div class="workspace seat-stage ${context.title.category === "SPORTS" ? "stadium-seat-stage" : ""}">
       <section class="card theatre" aria-labelledby="seat-heading">
+        <dialog id="tour-modal" aria-label="Explore in 3D"></dialog><div id="tour">
+          <div class="tour-bar"><h2>Explore in 3D</h2>
+            <button id="expand-tour" type="button" class="subtle" aria-expanded="false">Expand</button>
+          </div>
+          <div class="preview-frame">
+            <canvas id="seat-preview" aria-label="Illustrative 3D view. Use the seat map below for keyboard selection."></canvas>
+            <span class="preview-caption" id="preview-label" aria-live="polite">Overview</span>
+          </div>
+          <div class="tour-bar">
+            <button id="reset-tour" class="subtle" type="button">Overview</button>
+            <button id="lights" class="subtle" type="button" aria-pressed="false">Dim lights</button>
+          </div>
+          <p>Drag to look around. Tap a seat to select it and preview the view. Illustrative layout.</p>
+        </div>
         <h2 id="seat-heading">Seat map</h2><p id="availability" role="status">Loading availability…</p>
-        <div class="auditorium"><div class="stage"><span>${state.format === "LIVE" ? "STAGE" : "SCREEN"}</span></div>
+        <div class="auditorium"><div class="stage"><span>${destination.toUpperCase()}</span></div>
         <div id="grid" aria-label="Seats"></div></div>
         <ul class="legend" aria-label="Seat states">
           <li><i class="legend-available"></i>Available</li><li><i class="legend-selected"></i>Selected</li>
           <li><i class="legend-held"></i>Held</li><li><i class="legend-booked"></i>Booked</li></ul>
       </section>
       <aside class="card summary" aria-labelledby="preview-heading">
-        <h2 id="preview-heading">View from your seat</h2>
-        <p>Choose a seat to see an illustrative view of the ${state.format === "LIVE" ? "stage" : "screen"}.</p>
-        <div class="preview-frame"><canvas id="seat-preview" aria-label="Illustrative 3D auditorium view"></canvas>
-          <span class="preview-caption" id="preview-label">Auditorium overview</span></div>
+        <h2 id="preview-heading">Your seats</h2>
+        <button type="button" class="subtle" id="see-view">View in 3D</button>
         <div id="selected-seats" class="selected-list"></div>
         <div class="receipt-row"><span>Ticket subtotal</span><strong id="seat-subtotal"></strong></div>
         <button id="hold-seats" class="primary" type="button">Hold seats and continue</button>
@@ -351,7 +367,39 @@ function renderSeats(context) {
         <p id="waitlist-status" role="status"></p>
       </aside>
     </div>`;
-  const move = seatView(el("seat-preview"), context.screening.row_count, context.screening.column_count);
+  const tour = el("tour");
+  viewer = seatView(el("seat-preview"), context.screening.row_count, context.screening.column_count, mode);
+  tour.hidden = !viewer;
+  el("reset-tour").onclick = () => {
+    viewer.move();
+    el("preview-label").textContent = "Overview";
+  };
+  el("lights").onclick = ({currentTarget: button}) => {
+    const dim = button.getAttribute("aria-pressed") !== "true";
+    viewer.lights(dim);
+    button.setAttribute("aria-pressed", String(dim));
+  };
+  const modal = el("tour-modal");
+  const expand = el("expand-tour");
+  expand.onclick = () => {
+    if (modal.open) return modal.close();
+    modal.append(tour);
+    expand.textContent = "Close";
+    expand.setAttribute("aria-expanded", "true");
+    modal.showModal();
+  };
+  el("see-view").hidden = !viewer;
+  el("see-view").onclick = () => {
+    viewer.move([...selected.values()].at(-1));
+    el("preview-label").textContent = selected.size ? "Seat " + [...selected.values()].at(-1) : "Overview";
+    expand.click();
+  };
+  modal.onclose = () => {
+    modal.after(tour);
+    expand.textContent = "Expand";
+    expand.setAttribute("aria-expanded", "false");
+    expand.focus();
+  };
   el("join-waitlist").onclick = () => act(async () => {
     const entry = await api("/events/" + context.screening.event_id + "/waitlist", {method:"POST"});
     el("waitlist-status").textContent = entry.status === "WAITING" ? "You’re on the waitlist." : entry.status;
@@ -361,16 +409,18 @@ function renderSeats(context) {
     if (!seat) return;
     const id = Number(seat.dataset.seat);
     const label = seat.dataset.label;
-    move(id);
-    el("seat-preview").setAttribute("aria-label", "Illustrative auditorium view from seat " + label);
-    el("preview-label").textContent = "Seat " + label;
-    el("preview-label").title = seat.dataset.seatClass + " · " + rupees(Number(seat.dataset.price));
     if (busy || seat.dataset.state !== "AVAILABLE") return;
     notice();
     holdRequest = null;
     if (selected.has(id)) selected.delete(id);
     else if (selected.size < 6) selected.set(id, label);
-    else notice("You can hold up to six seats at a time.", true);
+    else {
+      el("preview-label").textContent = "Six seats selected · Remove one first";
+      return notice("You can hold up to six seats at a time.", true);
+    }
+    viewer?.move(selected.has(id) ? label : undefined);
+    el("preview-label").textContent = selected.has(id)
+      ? "Seat " + label + " · " + rupees(Number(seat.dataset.price)) : "Overview";
     renderSelection(context);
   };
   el("hold-seats").onclick = () => act(async () => {
@@ -397,6 +447,8 @@ function renderSeats(context) {
 }
 
 function closeSeatStream() {
+  viewer?.destroy();
+  viewer = null;
   seatStream?.close();
   seatStream = null;
   streamConnected = false;
@@ -416,6 +468,7 @@ function renderSelection(context) {
   const grid = el("grid");
   grid.querySelectorAll("[data-seat][data-state=AVAILABLE]").forEach(button =>
     button.setAttribute("aria-pressed", String(selected.has(Number(button.dataset.seat)))));
+  viewer?.sync(grid);
   el("selected-seats").innerHTML = labels.length ? labels.map(label => '<span class="seat-chip">' + escape(label) + '</span>').join("") :
     '<div class="empty-selection">Select seats to add them here.</div>';
   const subtotal = [...selected.keys()].reduce((sum, id) =>
