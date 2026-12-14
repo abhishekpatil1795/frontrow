@@ -4,7 +4,7 @@ import os
 from datetime import timedelta
 from uuid import uuid4
 
-from booking.catalog import MEALS
+from booking import pricing, waitlist
 from booking.db import engine, rows, sql
 
 HOLD_SECONDS = int(os.getenv("HOLD_SECONDS", "300"))
@@ -66,7 +66,22 @@ def event_seat_count(db, user_id, event_id, now, excluded_order=None):
 def hold(db, user_id, event_id, seats, hold_ip):
     if len(seats) > MAX_SEATS:
         return 409, {"detail": "Seat hold limit exceeded"}
+    # Reject a visible conflict before joining the allocation locks. The
+    # conditional UPDATE below still decides which requests can allocate.
+    visible = sql(db, """
+        SELECT count(*) AS found, count(*) FILTER (
+            WHERE (s.expires_at IS NULL OR s.expires_at <= statement_timestamp())
+              AND c.order_id IS NULL
+        ) AS free
+        FROM seats s LEFT JOIN confirmed_seats c ON c.event_id=s.event_id AND c.seat_id=s.id
+        WHERE s.event_id=:event AND s.id=ANY(:seats)
+    """, event=event_id, seats=seats).mappings().one()
+    if visible["found"] != len(seats):
+        return 404, {"detail": "Seat not found"}
+    if visible["free"] != len(seats):
+        return 409, {"detail": "One or more seats are unavailable"}
     sql(db, "SELECT id FROM users WHERE id = :user FOR NO KEY UPDATE", user=user_id)
+    waitlist.lock_inventory(db, event_id)
     sql(db, "SELECT pg_advisory_xact_lock(hashtextextended(:quota, 0))",
         quota=f"hold-ip:{event_id}:{hold_ip}")
     if len(lock_seats(db, event_id, seats)) != len(seats):
@@ -92,6 +107,9 @@ def hold(db, user_id, event_id, seats, hold_ip):
     if ip_seats + len(seats) > MAX_IP_EVENT_HOLDS:
         return 409, {"detail": "Per-event seat hold limit reached for this network"}
 
+    if not waitlist.protect(db, event_id, user_id, len(seats)):
+        return 409, {"detail": "Seats are reserved for the waitlist"}
+
     order_id = uuid4()
     expires = now + timedelta(seconds=HOLD_SECONDS)
     if screening:
@@ -101,8 +119,11 @@ def hold(db, user_id, event_id, seats, hold_ip):
         VALUES (:order, :user, :event, :now, :expires, :ip)
     """, order=order_id, user=user_id, event=event_id, now=now, expires=expires, ip=hold_ip)
     sql(db, """
-        INSERT INTO order_seats (order_id, event_id, seat_id)
-        SELECT :order, :event, id FROM unnest(CAST(:seats AS integer[])) AS ids(id)
+        INSERT INTO order_seats (order_id, event_id, seat_id, unit_paise)
+        SELECT :order, s.event_id, s.id, COALESCE(sc.ticket_paise, 0) *
+            CASE s.seat_class WHEN 'premium' THEN 120 WHEN 'recliner' THEN 150 ELSE 100 END / 100
+        FROM seats s LEFT JOIN screenings sc ON sc.event_id=s.event_id
+        WHERE s.event_id=:event AND s.id=ANY(:seats)
     """, order=order_id, event=event_id, seats=seats)
     claimed = sql(db, """
         UPDATE seats AS s SET held_order_id = :order, expires_at = :expires
@@ -113,14 +134,18 @@ def hold(db, user_id, event_id, seats, hold_ip):
     """, order=order_id, expires=expires, event=event_id, seats=seats, now=now)
     if claimed.rowcount != len(seats):
         raise SeatConflict
-    return 201, {"order_id": str(order_id), "expires_at": expires.isoformat(), "seat_ids": seats}
+    waitlist.complete(db, event_id, user_id, order_id)
+    ticket_total = sql(db, "SELECT sum(unit_paise) FROM order_seats WHERE order_id=:id",
+                       id=order_id).scalar_one()
+    return 201, {"order_id": str(order_id), "expires_at": expires.isoformat(),
+                 "seat_ids": seats, "ticket_total_paise": ticket_total}
 
 
 class SeatConflict(Exception):
     pass
 
 
-def checkout(db, user_id, order_id, meal, payment_kind):
+def checkout(db, user_id, order_id, meal, payment_kind, promo=None):
     order = lock_order(db, order_id)
     if not order or order["user_id"] != user_id:
         return 404, {"detail": "Order not found"}
@@ -133,14 +158,22 @@ def checkout(db, user_id, order_id, meal, payment_kind):
                  ).scalar_one_or_none()
     if payment_kind == "stripe" and ticket is None:
         return 409, {"detail": "This event is unavailable for hosted checkout."}
-    total = (ticket or 0) * len(seats) + MEALS[meal]
+    from fastapi import HTTPException
+    try:
+        breakdown = pricing.quote(db, order, meal, promo)
+    except HTTPException as error:
+        return error.status_code, {"detail": error.detail}
+    total = breakdown["total"]
+    if payment_kind == "stripe" and total < 50:
+        return 409, {"detail": "The total is below the gateway minimum"}
     payment_kind = order["payment_kind"] if order["checkout_started_at"] else payment_kind
     started = sql(db, """
         UPDATE orders SET checkout_started_at = COALESCE(checkout_started_at, :now),
                           next_reconcile_at = COALESCE(next_reconcile_at, :now),
                           meal = CASE WHEN checkout_started_at IS NULL THEN :meal ELSE meal END,
                           total_paise = CASE WHEN checkout_started_at IS NULL THEN :total ELSE total_paise END,
-                          payment_kind = CASE WHEN checkout_started_at IS NULL THEN :kind ELSE payment_kind END
+                          payment_kind = CASE WHEN checkout_started_at IS NULL THEN :kind ELSE payment_kind END,
+                          pricing = COALESCE(pricing, CAST(:pricing AS jsonb))
         WHERE id = :id AND status = 'PENDING_PAYMENT' AND expires_at > :now
           AND NOT EXISTS (
             SELECT 1 FROM order_seats AS os
@@ -148,11 +181,14 @@ def checkout(db, user_id, order_id, meal, payment_kind):
             WHERE os.order_id = :id AND
                 (s.held_order_id IS DISTINCT FROM :id OR s.expires_at <= :now)
           )
-    """, id=order_id, now=now, meal=meal, total=total, kind=payment_kind)
+    """, id=order_id, now=now, meal=meal, total=total, kind=payment_kind, pricing=json.dumps(breakdown))
     if not started.rowcount:
         return 409, {"detail": "Order has no active hold"}
+    if promo and not order["checkout_started_at"]:
+        sql(db, "INSERT INTO promo_uses VALUES (:promo,:order,:user)",
+            promo=promo, order=order_id, user=user_id)
     return 202, {"order_id": str(order_id), "status": "PENDING_PAYMENT", "payment_kind": payment_kind,
-                 "total_paise": order["total_paise"] if order["checkout_started_at"] else total}
+                 "total_paise": order["total_paise"] if order["checkout_started_at"] else total, "pricing": breakdown}
 
 
 def idempotent(user, operation, key, payload, action):
@@ -182,11 +218,12 @@ def idempotent(user, operation, key, payload, action):
                 status, body = action(db)
         except SeatConflict:
             status, body = 409, {"detail": "At least one seat is unavailable"}
-        sql(db, """
+        stored = sql(db, """
             UPDATE idempotency SET status_code = :status, body = CAST(:body AS jsonb)
             WHERE user_id = :user AND operation = :op AND key = :key
-        """, **params, status=status, body=json.dumps(body))
-        return status, body
+            RETURNING body
+        """, **params, status=status, body=json.dumps(body)).scalar_one()
+        return status, stored
 
 
 def replay(record, request_hash):
@@ -215,13 +252,15 @@ def cancel(db, user_id, order_id):
 
 def history(db, user_id, *, before=None, before_id=None, order_id=None, limit=50):
     return rows(db, """
-        SELECT o.id, o.event_id, o.created_at, o.expires_at, o.meal, o.total_paise, o.checkout_started_at, o.refund_due, e.name AS title,
+        SELECT o.id, o.event_id, o.created_at, o.expires_at, o.meal, o.total_paise, o.checkout_started_at, o.refund_due, o.pricing, e.name AS title,
+            l.column_count, sc.starts_at,
             CASE WHEN o.status = 'PENDING_PAYMENT' AND o.expires_at <= clock_timestamp()
                 THEN 'EXPIRED' ELSE o.status END AS status,
             array_agg(os.seat_id ORDER BY os.seat_id) AS seat_ids
-        FROM orders o JOIN order_seats os ON os.order_id = o.id JOIN events e ON e.id = o.event_id
+        FROM orders o JOIN order_seats os ON os.order_id = o.id JOIN events e ON e.id = o.event_id JOIN layouts l ON l.id=e.layout_id
+        LEFT JOIN screenings sc ON sc.event_id=e.id
         WHERE o.user_id = :user
           AND (CAST(:order_id AS uuid) IS NULL OR o.id=:order_id)
           AND (CAST(:before AS timestamptz) IS NULL OR (o.created_at,o.id) < (:before,:before_id))
-        GROUP BY o.id, e.name ORDER BY o.created_at DESC, o.id DESC LIMIT :limit
+        GROUP BY o.id, e.name, l.column_count, sc.starts_at ORDER BY o.created_at DESC, o.id DESC LIMIT :limit
     """, user=user_id, before=before, before_id=before_id, order_id=order_id, limit=limit)

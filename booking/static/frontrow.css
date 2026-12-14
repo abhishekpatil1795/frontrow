@@ -219,3 +219,31 @@ dialog::backdrop { background: #201b37a3 }
 .seat-column-8 { grid-column: 8 }
 .seat-column-9 { grid-column: 9 }
 .seat-column-10 { grid-column: 10 }
+
+.layout-6 { grid-template-columns: 19px repeat(3,minmax(0,1fr)) minmax(8px,.52fr) repeat(3,minmax(0,1fr)) 19px }
+.layout-6 .row-end { grid-column: 9 }
+.layout-8 { grid-template-columns: 19px repeat(4,minmax(0,1fr)) minmax(8px,.52fr) repeat(4,minmax(0,1fr)) 19px }
+.layout-8 .row-end { grid-column: 11 }
+.layout-10 { grid-template-columns: 19px repeat(5,minmax(0,1fr)) minmax(8px,.52fr) repeat(5,minmax(0,1fr)) 19px }
+.layout-10 .row-end { grid-column: 13 }
+.layout-12 { grid-template-columns: 19px repeat(6,minmax(0,1fr)) minmax(8px,.52fr) repeat(6,minmax(0,1fr)) 19px }
+.layout-12 .row-end { grid-column: 15 }
+.sports-card { border-color: #b7d8c6 }
+.sports-card strong { color: #0d6b4c }
+.sports-card:hover { border-color: #1c9b6b; background: #f3fff8 }
+.stadium-seat-stage .stage { background: linear-gradient(135deg,#1d7a58,#54b984); color: #f3fff8 }
+.seat-column-6 { grid-column: 6 }
+.seat-column-11 { grid-column: 11 }
+.seat-column-12 { grid-column: 12 }
+.seat-column-13 { grid-column: 13 }
+.seat-column-14 { grid-column: 14 }
+.seat[data-seat-class=premium] { font-weight: 900 }
+.seat[data-seat-class=recliner] { border-bottom-width: 5px }
+.ticket-image { width: min(190px, 100%); display: block; margin: 10px auto; background: white }
+
+#film-search { padding-bottom: 15px }
+#film-search select, .catalog-editor select { display: inline-block; margin-top: 0 }
+#film-search input, .catalog-editor input, #promo-form input { border: 1px solid var(--line); border-radius: 8px; padding: 8px }
+#admin-output:has(.receipt) { white-space: normal; font-family: inherit }
+#admin-editor { display: grid; gap: 10px; margin-top: 10px }
+#admin-editor label { display: grid; gap: 4px; font-size: .83rem }

@@ -15,7 +15,7 @@ python -m booking.seed
 
 uvicorn booking.mock_provider:app --host 127.0.0.1 --port "$mock_port" &
 mock_pid=$!
-uvicorn booking.api:app --host 0.0.0.0 --port "$port" --backlog 2048 --no-proxy-headers &
+uvicorn booking.api:app --host 0.0.0.0 --port "$port" --backlog 2048 --no-proxy-headers --no-access-log &
 api_pid=$!
 python -m booking.worker &
 worker_pid=$!

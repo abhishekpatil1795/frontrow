@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f7f7f3">
+  <meta name="description" content="Find films and live shows, choose your view, and book with Frontrow.">
+  <meta name="frontrow-api-base" content="/api">
+  <meta name="htmx-config" content='{"includeIndicatorStyles":false,"allowEval":false,"allowScriptTags":false}'>
+  <title>Frontrow · Book your next night out</title>
+  <link rel="icon" href="/static/frontrow.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/frontrow.css">
+</head>
+<body>
+  <div id="root"></div>
+  <script src="/static/htmx.min.js" defer></script>
+  <script src="/static/seat-view.js" defer></script>
+  <script type="module" src="/src/main.jsx"></script>
+</body>
+</html>

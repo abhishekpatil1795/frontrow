@@ -10,6 +10,7 @@ from pydantic import BaseModel
 from booking.config import secret
 from booking.db import engine, sql
 from booking.realtime import publish_seats
+from booking.tickets import issue
 from booking.orders import (MAX_EVENT_SEATS, database_time, event_seat_count, lock_order, lock_seats,
                             notify, order_seats, release)
 
@@ -109,6 +110,8 @@ def resolve(db, order, payment_status):
           AND payment_resolved_at IS NULL
     """, status=status, id=order_id, now=now)
     release(db, order)
+    if status == "CONFIRMED":
+        issue(db, order_id)
     notify(db, order_id, status)
 
 
@@ -137,7 +140,7 @@ def acknowledge_refund(order_id):
         changed = sql(db, """
             UPDATE orders SET status = 'REFUNDED', refund_due = false,
                               payment_resolved_at = clock_timestamp()
-            WHERE id = :id AND status = 'EXPIRED' AND refund_due
+            WHERE id = :id AND status IN ('EXPIRED','CONFIRMED') AND refund_due
         """, id=order_id)
         if changed.rowcount:
             notify(db, order_id, "REFUNDED")

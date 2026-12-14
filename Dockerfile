@@ -11,3 +11,4 @@ RUN groupadd --system --gid 10001 frontrow \
     && install -d -o frontrow -g frontrow /data
 COPY --chown=frontrow:frontrow . .
 USER frontrow
+CMD ["bash", "deploy/start-cloud-run.sh", "web"]

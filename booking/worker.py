@@ -2,7 +2,7 @@ import logging
 import os
 import time
 
-from booking import catalog, stripe_checkout
+from booking import catalog, outbound, stripe_checkout, waitlist
 from booking.config import validate_secrets
 from booking.db import engine, rows, sql
 from booking.orders import database_time, lock_order, lock_seats, order_seats
@@ -33,7 +33,7 @@ def claim_reconciliation():
         return rows(db, """
             WITH due AS (
                 SELECT id FROM orders
-                WHERE checkout_started_at IS NOT NULL AND payment_resolved_at IS NULL
+                WHERE checkout_started_at IS NOT NULL AND (payment_resolved_at IS NULL OR refund_due)
                   AND next_reconcile_at <= statement_timestamp()
                 ORDER BY next_reconcile_at, id LIMIT 10 FOR NO KEY UPDATE SKIP LOCKED
             )
@@ -67,20 +67,6 @@ def reconcile(order_id, refund_due, past_grace=False):
         stop_unpaid(order_id)
 
 
-def notify_pending():
-    with engine.begin() as db:
-        pending = rows(db, """
-            SELECT order_id, kind FROM notifications WHERE delivered_at IS NULL
-            ORDER BY order_id, kind LIMIT 50 FOR UPDATE SKIP LOCKED
-        """)
-        for row in pending:
-            log.info("order=%s state=%s", row["order_id"], row["kind"])
-            sql(db, """
-                UPDATE notifications SET delivered_at = clock_timestamp()
-                WHERE order_id = :id AND kind = :kind
-            """, id=row["order_id"], kind=row["kind"])
-
-
 def retention():
     with engine.begin() as db:
         sql(db, "DELETE FROM auth_challenges WHERE expires_at < statement_timestamp() - interval '1 day'")
@@ -105,28 +91,33 @@ def retention():
         """)
 
 
+def run_tick(*, maintenance=False):
+    if maintenance:
+        catalog.ensure_schedule()
+        retention()
+    for _ in range(50):
+        if not expire_one():
+            break
+    waitlist.advance()
+    outbound.notify_pending()
+    outbound.notify_waitlist()
+    for row in claim_reconciliation():
+        if row["payment_kind"] == "stripe":
+            stripe_checkout.reconcile(row)
+        else:
+            reconcile(row["id"], row["refund_due"], row["past_grace"])
+
+
 def main():
     validate_secrets()
     logging.basicConfig(level=logging.INFO)
-    next_retention = 0
-    next_schedule = 0
+    next_maintenance = 0
     while True:
         try:
-            if time.monotonic() >= next_schedule:
-                catalog.ensure_schedule()
-                next_schedule = time.monotonic() + 3600
-            if time.monotonic() >= next_retention:
-                retention()
-                next_retention = time.monotonic() + 3600
-            for _ in range(50):
-                if not expire_one():
-                    break
-            notify_pending()
-            for row in claim_reconciliation():
-                if row["payment_kind"] == "stripe":
-                    stripe_checkout.reconcile(row)
-                else:
-                    reconcile(row["id"], row["refund_due"], row["past_grace"])
+            due = time.monotonic() >= next_maintenance
+            run_tick(maintenance=due)
+            if due:
+                next_maintenance = time.monotonic() + 3600
         except Exception:
             log.exception("Job iteration failed")
         time.sleep(float(os.getenv("JOB_INTERVAL", "0.5")))

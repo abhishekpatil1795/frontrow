@@ -18,6 +18,7 @@ from booking.auth import JWT_SECRET, token
 from booking.config import DEV, flag
 from booking.db import engine, sql
 from booking.optimization import limit_otp, rate_limit
+from booking.observability import OTP
 
 router = APIRouter(prefix="/auth/wizard")
 RESEND_KEY = os.getenv("RESEND_API_KEY")
@@ -30,7 +31,7 @@ GOOGLE_SECRET = os.getenv("GOOGLE_CLIENT_SECRET")
 ORIGIN = (os.getenv("PUBLIC_SITE_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").rstrip("/")
 GOOGLE_ENABLED = bool(GOOGLE_ID and GOOGLE_SECRET and ORIGIN)
 DEMO_ENABLED = flag("DEMO_LOGIN_ENABLED", DEV)
-CALLBACK = ORIGIN + "/auth/wizard/google/callback"
+CALLBACK = os.getenv("GOOGLE_REDIRECT_URI") or ORIGIN + "/auth/wizard/google/callback"
 GOOGLE_FLOW = "frontrow_google_flow"
 GOOGLE_TICKET = "frontrow_google_ticket"
 MOBILE_PREFIXES = tuple(prefix.strip() for prefix in os.getenv("OTP_MOBILE_COUNTRY_CODES", "").split(",")
@@ -118,6 +119,7 @@ def start(payload: Challenge, request: Request):
             digest=challenge_digest(challenge, code))
     if payload.method != "demo":
         deliver(payload.method, identifier, code)
+    OTP.labels(payload.method).inc()
     result = {"challenge_id": challenge, "destination": identifier}
     if payload.method == "demo":
         result["demo_code"] = code
@@ -212,6 +214,9 @@ def google_callback(request: Request, state: str = "", code: str = ""):
         return result
     with engine.begin() as db:
         user = verified_user(db, "google", profile["sub"])
+        if isinstance(profile.get("email"), str) and len(profile["email"]) <= 254:
+            sql(db, "UPDATE users SET notification_email=:email WHERE id=:id",
+                email=profile["email"], id=user)
     result.headers["location"] = "/?auth=google"
     result.set_cookie(GOOGLE_TICKET, short_token(GOOGLE_TICKET, user=user), httponly=True,
                       secure=ORIGIN.startswith("https://"), max_age=300, samesite="lax")

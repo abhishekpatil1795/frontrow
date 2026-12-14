@@ -1,3 +1,4 @@
+const apiBase = document.querySelector('meta[name="frontrow-api-base"]')?.content || "";
 const el = id => document.getElementById(id);
 const stages = ["City", "Show", "Venue", "Date", "Time", "Format", "Seats", "Snacks", "Payment"];
 const fields = ["city", "title", "venue", "date", "time", "format"];
@@ -25,7 +26,9 @@ let renderGeneration = 0;
 let holdRequest;
 let selected = new Map();
 let state = readJourney();
-let returnedOrder = new URLSearchParams(location.search).get("payment");
+const searchParams = new URLSearchParams(location.search);
+let returnedOrder = searchParams.get("payment") || searchParams.get("booking");
+let invitedScreening = Number(searchParams.get("screening"));
 const authReturn = new URLSearchParams(location.search).get("auth");
 let receipts = new Map();
 
@@ -48,7 +51,7 @@ function timeLabel(time) {
   const [hour, minute] = time.split(":").map(Number);
   return (hour % 12 || 12) + ":" + String(minute).padStart(2, "0") + (hour < 12 ? " am" : " pm");
 }
-function seatLabel(id) { return String.fromCharCode(65 + Math.floor((id - 1) / 8)) + ((id - 1) % 8 + 1); }
+function seatLabel(id, columns = 8) { return String.fromCharCode(65 + Math.floor((id - 1) / columns)) + ((id - 1) % columns + 1); }
 
 function notice(message = "", error = false) {
   el("notice").textContent = message;
@@ -65,7 +68,7 @@ async function api(path, {method = "GET", body, key, withHeaders = false} = {}) 
   if (token) headers.set("Authorization", "Bearer " + token);
   if (key) headers.set("Idempotency-Key", key);
   if (body !== undefined) headers.set("Content-Type", "application/json");
-  const response = await fetch(path, {method, headers, body: body === undefined ? undefined : JSON.stringify(body)});
+  const response = await fetch(apiBase + path, {method, headers, body: body === undefined ? undefined : JSON.stringify(body)});
   const value = (response.headers.get("content-type") || "").includes("application/json")
     ? await response.json() : await response.text();
   if (!response.ok) {
@@ -172,7 +175,7 @@ function renderSignIn() {
     el(value + "-choice").onclick = () => { method = value; renderSignIn(); };
   }
   el("google-choice").disabled = !methods.google;
-  el("google-choice").onclick = () => location.assign("/auth/wizard/google/start");
+  el("google-choice").onclick = () => location.assign(apiBase + "/auth/wizard/google/start");
   if (methods[method]) formSubmit("contact-form", values => sendCode(method, values.identifier));
   if (methods.demo) el("demo-choice").onclick = event => authAction(event.currentTarget, () => sendCode("demo", ""));
 }
@@ -255,17 +258,32 @@ function options(title, description, choices) {
 }
 
 let filmFilter = "all";
+let filmQuery = "";
+let filmFormat = "";
 function renderFilms() {
   const ids = new Set(matching(1).map(s => s.title_id));
-  const cards = data.titles.filter(t => ids.has(t.id) && (filmFilter === "all" || t.kind === filmFilter));
+  const formatIds = new Set(matching(1).filter(show => !filmFormat || show.format === filmFormat).map(show => show.title_id));
+  const cards = data.titles.filter(t => ids.has(t.id) && formatIds.has(t.id) &&
+    (filmFilter === "all" || t.kind === filmFilter || t.category === filmFilter) && (t.name + " " + t.genre).toLowerCase().includes(filmQuery.toLowerCase()));
   el("step").innerHTML = `<div class="card journey-card">${heading("What are you watching?", state.city + " · Sample listings for the next seven days")}
     <div class="filters" aria-label="Show category">${[["all","All"],["MOVIE","Movies"],["LIVE","Live shows"]]
       .map(([id, label]) => `<button type="button" class="subtle" data-filter="${id}" aria-pressed="${filmFilter === id}">${label}</button>`).join("")}</div>
+    <form id="film-search" class="actions-row"><label>Title or genre <input name="search" type="search" value="${escape(filmQuery)}"></label>
+      <label>Format <select name="format">${["","2D","3D","LIVE"].map(format => `<option value="${format}" ${format === filmFormat ? "selected" : ""}>${format || "All formats"}</option>`).join("")}</select></label>
+      <button class="subtle">Search</button>
+    </form>
     <div class="films">${cards.map(t => `<button type="button" class="film-card" data-value="${escape(t.id)}">
       <img src="/static/${encodeURIComponent(t.id)}.webp" alt="" width="768" height="512">
       <div><strong>${escape(t.name)}</strong><small>${escape(t.genre)} · ${t.duration_minutes} min</small>
       <p>${escape(t.description)}</p></div></button>`).join("")}</div>
     ${cards.length ? "" : "<p>No titles are listed in this category.</p>"}</div>`;
+  el("film-search").onsubmit = event => {
+    event.preventDefault();
+    const fields = new FormData(event.currentTarget);
+    filmQuery = fields.get("search").trim();
+    filmFormat = fields.get("format");
+    renderFilms();
+  };
   el("step").querySelectorAll("[data-filter]").forEach(button => button.onclick = () => { filmFilter = button.dataset.filter; renderFilms(); });
   el("step").querySelectorAll("[data-value]").forEach(button => button.onclick = () => selectField(button.dataset.value));
 }
@@ -293,7 +311,7 @@ function render() {
   if (index === 4) return options("Choose a time", dateLabel(state.date) + " · IST",
     [...new Set(matching(4).map(s => s.time))].map(id => ({id, title: timeLabel(id), detail: "India Standard Time"})));
   if (index === 5) return options("Choose a format", dateLabel(state.date) + " · " + timeLabel(state.time),
-    matching(5).map(s => ({id: s.format, title: s.format === "LIVE" ? "Live on stage" : s.format,
+    matching(5).map(s => ({id: s.format, title: data.titles.find(t => t.id === state.title)?.category === "SPORTS" ? "Stadium match" : s.format === "LIVE" ? "Live on stage" : s.format,
       detail: rupees(s.ticket_paise) + " per seat"})));
   if (index === 9) return renderReceipt();
   if (index === 8) return renderPayment();
@@ -312,7 +330,7 @@ function showLine(context) {
 
 function renderSeats(context) {
   el("step").innerHTML = `${heading("Choose your seats", showLine(context))}
-    <div class="workspace seat-stage">
+    <div class="workspace seat-stage ${context.title.category === "SPORTS" ? "stadium-seat-stage" : ""}">
       <section class="card theatre" aria-labelledby="seat-heading">
         <h2 id="seat-heading">Seat map</h2><p id="availability" role="status">Loading availability…</p>
         <div class="auditorium"><div class="stage"><span>${state.format === "LIVE" ? "STAGE" : "SCREEN"}</span></div>
@@ -329,9 +347,15 @@ function renderSeats(context) {
         <div id="selected-seats" class="selected-list"></div>
         <div class="receipt-row"><span>Ticket subtotal</span><strong id="seat-subtotal"></strong></div>
         <button id="hold-seats" class="primary" type="button">Hold seats and continue</button>
+        <button id="join-waitlist" class="subtle" type="button" hidden>Join waitlist</button>
+        <p id="waitlist-status" role="status"></p>
       </aside>
     </div>`;
-  const move = seatView(el("seat-preview"));
+  const move = seatView(el("seat-preview"), context.screening.row_count, context.screening.column_count);
+  el("join-waitlist").onclick = () => act(async () => {
+    const entry = await api("/events/" + context.screening.event_id + "/waitlist", {method:"POST"});
+    el("waitlist-status").textContent = entry.status === "WAITING" ? "You’re on the waitlist." : entry.status;
+  });
   el("grid").onclick = event => {
     const seat = event.target.closest("[data-seat]");
     if (!seat) return;
@@ -340,6 +364,7 @@ function renderSeats(context) {
     move(id);
     el("seat-preview").setAttribute("aria-label", "Illustrative auditorium view from seat " + label);
     el("preview-label").textContent = "Seat " + label;
+    el("preview-label").title = seat.dataset.seatClass + " · " + rupees(Number(seat.dataset.price));
     if (busy || seat.dataset.state !== "AVAILABLE") return;
     notice();
     holdRequest = null;
@@ -354,8 +379,10 @@ function renderSeats(context) {
     try {
       const held = await api("/events/" + context.screening.event_id + "/holds", {method: "POST", ...holdRequest});
       state.hold = {...held, event: context.screening.event_id, ticket: context.screening.ticket_paise,
+        columns: context.screening.column_count || 8,
         title: context.title.name, description: showLine(context), checkoutKey: crypto.randomUUID()};
       state.meal = "none";
+      state.quote = null;
       holdRequest = null;
       selected.clear();
       go(7);
@@ -377,7 +404,7 @@ function closeSeatStream() {
 
 function openSeatStream(eventId) {
   if (!window.EventSource) return;
-  seatStream = new EventSource("/events/" + eventId + "/seats/stream");
+  seatStream = new EventSource(apiBase + "/events/" + eventId + "/seats/stream");
   const refresh = () => { streamConnected = true; void refreshSeats(); };
   seatStream.addEventListener("ready", refresh);
   seatStream.addEventListener("seats", refresh);
@@ -391,7 +418,9 @@ function renderSelection(context) {
     button.setAttribute("aria-pressed", String(selected.has(Number(button.dataset.seat)))));
   el("selected-seats").innerHTML = labels.length ? labels.map(label => '<span class="seat-chip">' + escape(label) + '</span>').join("") :
     '<div class="empty-selection">Select seats to add them here.</div>';
-  el("seat-subtotal").textContent = rupees(labels.length * context.screening.ticket_paise);
+  const subtotal = [...selected.keys()].reduce((sum, id) =>
+    sum + Number(grid.querySelector('[data-seat="' + id + '"]')?.dataset.price || context.screening.ticket_paise), 0);
+  el("seat-subtotal").textContent = rupees(subtotal);
   el("hold-seats").disabled = !labels.length || busy;
 }
 
@@ -403,13 +432,20 @@ async function refreshSeats() {
   const focused = document.activeElement?.dataset.seat;
   loadingGrid = true;
   try {
-    await htmx.ajax("GET", "/events/" + context.screening.event_id + "/seats", {target: grid, swap: "innerHTML"});
+    await htmx.ajax("GET", apiBase + "/events/" + context.screening.event_id + "/seats", {target: grid, swap: "innerHTML"});
     if (generation !== renderGeneration) return;
     const available = new Set([...grid.querySelectorAll("[data-state=AVAILABLE]")].map(b => Number(b.dataset.seat)));
     if (!holdRequest) {
       for (const id of selected.keys()) if (!available.has(id)) selected.delete(id);
     }
     el("availability").textContent = available.size + (available.size === 1 ? " seat available" : " seats available");
+    el("join-waitlist").hidden = available.size > 0;
+    if (!available.size || el("waitlist-status").textContent) {
+      const entry = await api("/events/" + context.screening.event_id + "/waitlist").catch(() => null);
+      if (generation !== renderGeneration) return;
+      if (entry?.status === "OFFERED") el("waitlist-status").textContent = "A seat is available for you until " + new Date(entry.offered_until).toLocaleTimeString() + ".";
+      if (entry?.status === "WAITING") el("waitlist-status").textContent = "You’re on the waitlist.";
+    }
     renderSelection(context);
     if (focused && document.activeElement === document.body) grid.querySelector('[data-seat="' + focused + '"]')?.focus({preventScroll:true});
   } catch {
@@ -429,11 +465,27 @@ function countdown() {
 }
 
 function holdSummary() {
+  const totals = state.quote;
+  const face = state.hold.ticket_total_paise ?? state.hold.ticket * state.hold.seat_ids.length;
+  const cost = totals ? [["Tickets", totals.tickets], ["Meal", totals.meal], ["Convenience fee", totals.fee],
+    ["GST", totals.gst], ...(totals.discount ? [["Promo discount", -totals.discount]] : [])] :
+    [["Tickets", face], ["Snacks", data.meals[state.meal]]];
+  const total = totals?.total ?? face + data.meals[state.meal];
   return `<div class="receipt"><div class="receipt-row"><span class="receipt-label">Seats</span>
-    <strong>${state.hold.seat_ids.map(seatLabel).join(", ")}</strong></div>
-    <div class="receipt-row"><span>Tickets</span><strong>${rupees(state.hold.ticket * state.hold.seat_ids.length)}</strong></div>
-    <div class="receipt-row"><span>Snacks</span><strong>${rupees(data.meals[state.meal])}</strong></div>
-    <div class="receipt-row receipt-total"><strong>Total</strong><strong>${rupees(state.hold.ticket * state.hold.seat_ids.length + data.meals[state.meal])}</strong></div></div>`;
+    <strong>${state.hold.seat_ids.map(id => seatLabel(id,state.hold.columns)).join(", ")}</strong></div>
+    ${cost.map(([label, amount]) => `<div class="receipt-row"><span>${label}</span><strong>${rupees(amount)}</strong></div>`).join("")}
+    <div class="receipt-row receipt-total"><strong>Total</strong><strong>${rupees(total)}</strong></div></div>`;
+}
+
+async function updateQuote(promo = null) {
+  const id = state.hold?.order_id;
+  if (!id) return;
+  const quote = await api("/orders/" + id + "/quote", {method:"POST",body:{meal:state.meal,promo}});
+  if (state.step === 8 && state.hold?.order_id === id) {
+    state.quote = quote;
+    save();
+    renderPayment();
+  }
 }
 
 function renderSnacks(context) {
@@ -448,11 +500,12 @@ function renderSnacks(context) {
     <button type="button" class="quiet" id="release">Release seats</button></div></div>`;
   el("step").querySelectorAll("[data-meal]").forEach(button => button.onclick = () => {
     state.meal = button.dataset.meal;
+    state.quote = null;
     save();
     renderSnacks(context);
     el("step").querySelector('[data-meal="' + state.meal + '"]').focus();
   });
-  el("continue-payment").onclick = () => go(8);
+  el("continue-payment").onclick = () => act(async () => { go(8); await updateQuote(); });
   el("release").onclick = () => act(release);
   countdown();
 }
@@ -470,9 +523,17 @@ function renderPayment() {
   const stripe = (state.hold.paymentKind || (configuration.stripe_enabled ? "stripe" : "mock")) === "stripe";
   el("step").innerHTML = `<div class="card journey-card checkout">${heading("Review and pay", state.hold.description)}
     <p class="hold-clock" id="hold-clock"></p>${holdSummary()}
+    ${state.hold.checkoutStarted ? "" : `<form id="promo-form" class="actions-row">
+      <label>Promo code <input name="promo" maxlength="24" value="${escape(state.quote?.promo || "")}"></label>
+      <button type="submit" class="subtle">Apply code</button></form>`}
     <p>${stripe ? "Payment opens in Stripe’s hosted checkout." : "Demo checkout simulates a payment. No money is charged."}</p>
     <div class="actions-row"><button id="pay" class="primary" type="button">${stripe ? "Pay securely with Stripe" : "Pay in demo"}</button>
     <button id="release" type="button" class="quiet">Release seats</button></div></div>`;
+  if (el("promo-form")) el("promo-form").onsubmit = event => {
+    event.preventDefault();
+    const promo = new FormData(event.currentTarget).get("promo").trim();
+    void act(() => updateQuote(promo || null));
+  };
   el("pay").onclick = () => act(pay);
   el("release").onclick = () => act(release);
   countdown();
@@ -481,7 +542,7 @@ function renderPayment() {
 async function pay() {
   const hold = state.hold;
   const orderPath = "/orders/" + hold.order_id;
-  const checkout = await api(orderPath + "/checkout", {method: "POST", key: hold.checkoutKey, body: {meal: state.meal}});
+  const checkout = await api(orderPath + "/checkout", {method: "POST", key: hold.checkoutKey, body: {meal: state.meal, promo: state.quote?.promo || null}});
   hold.paymentKind = checkout.payment_kind || "mock";
   hold.checkoutStarted = true;
   save();
@@ -513,7 +574,7 @@ function renderReceipt() {
   el("step").innerHTML = `<div class="card journey-card checkout">${heading(message, when)}
     ${description ? "<p>" + escape(description) + "</p>" : ""}
     ${receipt ? `<div class="receipt"><div class="receipt-row"><span>Booking</span><strong>${escape(state.receiptTitle || receipt.title || titleFor(receipt.event_id))}</strong></div>
-    <div class="receipt-row"><span>Seats</span><strong>${receipt.seat_ids.map(seatLabel).join(", ")}</strong></div>
+    <div class="receipt-row"><span>Seats</span><strong>${receipt.seat_ids.map(id => seatLabel(id, receipt.column_count)).join(", ")}</strong></div>
     <div class="receipt-row"><span>Total</span><strong>${rupees(receipt.total_paise)}</strong></div></div>` : ""}
     <div class="actions-row"><button id="again" class="primary" type="button">${canRetry ? "Return to payment" : "Browse shows"}</button>
     <button id="refresh-receipt" class="subtle" type="button">Refresh status</button></div></div>`;
@@ -565,6 +626,16 @@ async function loadCatalog() {
   el("step").innerHTML = '<div class="card journey-card"><p>Loading the show calendar…</p></div>';
   try {
     data = await api("/catalog");
+    if (invitedScreening && !returnedOrder) {
+      const screening = data.screenings.find(show => show.event_id === invitedScreening);
+      if (screening) {
+        const venue = data.venues.find(v => v.id === screening.venue_id);
+        state = {step: 6, city: venue.city, title: screening.title_id, venue: screening.venue_id,
+          date: screening.date, time: screening.time, format: screening.format};
+        save();
+      }
+      invitedScreening = 0;
+    }
     if (returnedOrder && /^[0-9a-f-]{36}$/i.test(returnedOrder)) {
       if (state.receipt !== returnedOrder) {
         delete state.receiptTitle;
@@ -586,23 +657,76 @@ async function loadCatalog() {
   }
 }
 
+let orderFilter = "upcoming";
+let ticketImageUrl;
+
+async function attachment(path) {
+  const response = await fetch(apiBase + path, {headers:{Authorization:"Bearer " + token}});
+  if (!response.ok) throw new Error("This download is unavailable.");
+  return URL.createObjectURL(await response.blob());
+}
+
 async function appendOrders(cursor = "") {
   const list = el("order-list");
   const nextButton = el("more-bookings");
   nextButton.hidden = true;
+  const filter = orderFilter;
   try {
     const query = cursor ? "?cursor=" + encodeURIComponent(cursor) : "";
     const {value: orders, headers} = await api("/orders" + query, {withHeaders: true});
-    if (!cursor) list.replaceChildren();
-    list.insertAdjacentHTML("beforeend", orders.map(order => `<div class="order">
-      <div class="order-top"><strong>${escape(titleFor(order.event_id))}</strong>
-        <span class="order-state" data-status="${escape(order.status)}">${escape(orderNames[order.status] || order.status)}</span></div>
-      <small>${order.seat_ids.map(seatLabel).join(", ")} · ${rupees(order.total_paise)}</small></div>`).join(""));
-    if (!cursor && !orders.length) list.textContent = "You don’t have any bookings yet.";
+    if (filter !== orderFilter) return;
+    if (!cursor) {
+      list.innerHTML = `<div class="filters"><button id="current-orders" class="subtle" aria-pressed="${filter === "upcoming"}">Current</button>
+        <button id="past-orders" class="subtle" aria-pressed="${filter === "past"}">Past bookings</button></div>
+        <div id="ticket-detail"></div>`;
+      el("current-orders").onclick = () => { orderFilter = "upcoming"; appendOrders(); };
+      el("past-orders").onclick = () => { orderFilter = "past"; appendOrders(); };
+    }
+    const visible = orders.filter(order => Boolean(order.starts_at && Date.parse(order.starts_at) < Date.now()) === (filter === "past"));
+    list.insertAdjacentHTML("beforeend", visible.map(order => `<div class="order">
+      <div class="order-top"><strong>${escape(order.title || titleFor(order.event_id))}</strong>
+        <span class="order-state" data-status="${escape(order.status)}">${escape(order.refund_due ? "Refund pending" : orderNames[order.status] || order.status)}</span></div>
+      <small>${order.seat_ids.map(id => seatLabel(id, order.column_count)).join(", ")} · ${rupees(order.total_paise)}</small>
+      ${order.status === "CONFIRMED" && !order.refund_due ? `<div class="actions-row">
+        <button class="subtle order-ticket" data-order="${escape(order.id)}">View QR ticket</button>
+        ${order.starts_at ? `<button class="quiet order-calendar" data-order="${escape(order.id)}">Download calendar</button>
+        ${Date.parse(order.starts_at) > Date.now() ? `<button class="quiet order-refund" data-order="${escape(order.id)}">Request refund</button>` : ""}` : ""}</div>` : ""}</div>`).join(""));
     const next = headers.get("X-Next-Cursor");
+    if (!cursor && !visible.length) list.insertAdjacentHTML("beforeend", "<p>No matching bookings on this page.</p>");
     nextButton.hidden = !next;
     nextButton.onclick = () => appendOrders(next);
+    list.querySelectorAll("[data-order]").forEach(button => button.onclick = () => orderAction(button));
   } catch (error) { list.textContent = error.message; }
+}
+
+async function orderAction(button) {
+  const path = "/orders/" + button.dataset.order;
+  const detail = el("ticket-detail");
+  button.disabled = true;
+  try {
+    if (button.classList.contains("order-ticket")) {
+      const url = await attachment(path + "/ticket/qr");
+      if (ticketImageUrl) URL.revokeObjectURL(ticketImageUrl);
+      ticketImageUrl = url;
+      const img = new Image();
+      img.className = "ticket-image";
+      img.alt = "Booking ticket QR code";
+      img.src = url;
+      detail.replaceChildren(img);
+    } else if (button.classList.contains("order-calendar")) {
+      const url = await attachment(path + "/calendar.ics");
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = "frontrow.ics";
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } else if (confirm("Request a refund and invalidate this ticket?")) {
+      await api(path + "/refund", {method:"POST"});
+      await appendOrders();
+      el("ticket-detail").textContent = "Refund requested. Check this booking for updates.";
+    }
+  } catch (error) { detail.textContent = error.message; }
+  finally { button.disabled = false; }
 }
 
 function showOrders() {
@@ -611,14 +735,84 @@ function showOrders() {
   void appendOrders();
 }
 
+const adminForms = {
+  venues: {fields: {id:"ID",city:"City",name:"Venue name",district:"District",layout_id:"Layout"}},
+  titles: {fields: {id:"ID",name:"Title",kind:"Kind",genre:"Genre",duration_minutes:"Duration in minutes",description:"Synopsis"}},
+  screenings: {fields: {event_id:"Existing screening ID (leave blank to create)",venue_id:"Venue ID",title_id:"Title ID",
+    starts_at:"Start in ISO 8601 format with timezone",format:"Format",ticket_paise:"Ticket price in paise"}},
+};
+
+async function editCatalog() {
+  const target = el("admin-output");
+  target.replaceChildren();
+  const records = await api("/admin/catalog");
+  const editor = document.createElement("section");
+  editor.className = "catalog-editor";
+  target.after(editor);
+  function form(resource, selectedIndex = "") {
+    const current = records[resource][Number(selectedIndex)];
+    const fields = adminForms[resource].fields;
+    editor.innerHTML = `<div class="actions-row"><label>Resource
+      <select id="admin-resource">${Object.keys(adminForms).map(r => `<option ${r === resource ? "selected" : ""}>${r}</option>`).join("")}</select></label>
+      <label>Existing record <select id="admin-record"><option value="">Create new</option>
+      ${records[resource].map((r, i) => `<option value="${i}" ${String(i) === selectedIndex ? "selected" : ""}>${escape(r.name || "Screening " + r.event_id)}</option>`).join("")}
+      </select></label></div>
+      <form id="admin-editor">${Object.entries(fields).map(([key,label]) => `<label>${label}<input name="${key}" value="${escape(selectedIndex ? current?.[key] : "")}" ${key === "event_id" ? "" : "required"}></label>`).join("")}
+      <button class="primary">Save changes</button></form><p id="editor-message" class="notice" role="status"></p>`;
+    el("admin-resource").onchange = event => form(event.target.value);
+    el("admin-record").onchange = event => form(resource, event.target.value);
+    el("admin-editor").onsubmit = async event => {
+      event.preventDefault();
+      const values = Object.fromEntries(new FormData(event.currentTarget));
+      const id = values.id || values.event_id;
+      delete values.id;
+      delete values.event_id;
+      for (const number of ["duration_minutes","ticket_paise"]) if (number in values) values[number] = Number(values[number]);
+      const path = "/admin/" + resource + (id ? "/" + encodeURIComponent(id) : "");
+      try {
+        await api(path, {method: id ? "PUT" : "POST", body: values});
+        editor.remove();
+        await editCatalog();
+        el("editor-message").textContent = "Changes saved.";
+      } catch (error) { el("editor-message").textContent = error.message; }
+    };
+  }
+  form("venues");
+}
+
 async function admin(path) {
+  el("admin-dialog").querySelector(".catalog-editor")?.remove();
+  const controls = el("admin-dialog").querySelector(".dialog-actions");
+  if (!el("admin-edit-catalog")) {
+    const button = document.createElement("button");
+    button.id = "admin-edit-catalog";
+    button.className = "subtle";
+    button.textContent = "Manage catalog";
+    button.onclick = () => {
+      el("admin-dialog").querySelector(".catalog-editor")?.remove();
+      void editCatalog().catch(error => { el("admin-output").textContent = error.message; });
+    };
+    controls.append(button);
+  }
   try {
     const data = await api(path);
     const next = el("more-admin");
     next.hidden = !data?.next_cursor;
     next.onclick = () => admin("/admin/stats?cursor=" + encodeURIComponent(data.next_cursor));
-    el("admin-output").textContent = typeof data === "string" ?
-      data.split("\n").filter(l => l.startsWith("booking_http_duration_seconds")).join("\n") : JSON.stringify(data, null, 2);
+    if (typeof data === "string") {
+      el("admin-output").textContent = data.split("\n").filter(l => l.startsWith("frontrow_") || l.startsWith("booking_http_duration_seconds")).join("\n");
+      return;
+    }
+    const stats = data.overview;
+    el("admin-output").innerHTML = `<div class="receipt">
+      <div class="receipt-row"><span>Net booked revenue</span><strong>${rupees(stats.revenue_paise)}</strong></div>
+      <div class="receipt-row"><span>Occupied seats</span><strong>${stats.occupied_seats} of ${stats.seats}</strong></div>
+      <div class="receipt-row"><span>Refunds due</span><strong>${stats.refunds_due}</strong></div>
+      <div class="receipt-row"><span>Failed payments</span><strong>${stats.failed_payments}</strong></div>
+      <div class="receipt-row"><span>Expired holds</span><strong>${data.hold_expiries}</strong></div>
+    </div><strong>Recent orders</strong>
+    <div class="order-list">${data.recent_orders.map(order =>
+      `<div class="order"><strong>${escape(orderNames[order.status])}</strong><small>${escape(order.id)} · Event ${order.event_id}</small></div>`).join("")}</div>`;
   } catch (error) { el("admin-output").textContent = error.message; }
 }
 
@@ -641,7 +835,7 @@ async function start() {
       const result = await api("/auth/wizard/google/session", {method: "POST"});
       setToken(result.access_token);
     } else if (!jwt()) setToken(null);
-    if (authReturn || returnedOrder) history.replaceState({}, "", "/");
+    if (authReturn || returnedOrder || invitedScreening) history.replaceState({}, "", "/");
     if (token) await loadCatalog();
     else if (authReturn === "error") authNotice("Google sign-in could not be verified. Please try again.");
   } catch {

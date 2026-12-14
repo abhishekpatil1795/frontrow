@@ -55,7 +55,7 @@ services:
       retries: 20
   app:
     <<: *booking
-    command: ["uvicorn", "booking.api:app", "--host", "0.0.0.0", "--port", "3000", "--backlog", "2048", "--no-proxy-headers"]
+    command: ["uvicorn", "booking.api:app", "--host", "0.0.0.0", "--port", "3000", "--backlog", "2048", "--no-proxy-headers", "--no-access-log"]
     depends_on:
       migrate:
         condition: service_completed_successfully

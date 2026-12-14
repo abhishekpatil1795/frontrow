@@ -28,21 +28,63 @@ TITLES = [
 ]
 
 
+def ensure_sports_schedule(db, day):
+    sql(db, """
+        INSERT INTO show_titles (id,name,kind,genre,duration_minutes,description,category)
+        VALUES ('football-city-derby','Mumbai City vs Bengaluru FC','LIVE','Football',120,
+                'A fast-paced league night under the lights.','SPORTS')
+        ON CONFLICT (id) DO UPDATE SET category='SPORTS'
+    """)
+    sql(db, """
+        WITH candidates AS MATERIALIZED (
+            SELECT nextval(pg_get_serial_sequence('events','id')) AS event_id,
+                   v.id AS venue_id, t.id AS title_id, t.name,
+                   (((CAST(:day AS date) + d.day_offset) + slot.slot)
+                       AT TIME ZONE 'Asia/Kolkata') AS starts_at,
+                   'LIVE' AS format, 89900 AS ticket
+            FROM venues v
+            CROSS JOIN show_titles t
+            CROSS JOIN generate_series(0, 6) d(day_offset)
+            CROSS JOIN (VALUES ('16:00'::time), ('20:00'::time)) slot(slot)
+            WHERE v.venue_type='STADIUM' AND t.id='football-city-derby'
+              AND NOT EXISTS (
+                SELECT 1 FROM screenings sc WHERE sc.venue_id=v.id AND sc.title_id=t.id
+                  AND sc.starts_at=(((CAST(:day AS date) + d.day_offset) + slot.slot)
+                      AT TIME ZONE 'Asia/Kolkata') AND sc.format='LIVE'
+              )
+        ), new_events AS (
+            INSERT INTO events (id,name,layout_id) OVERRIDING SYSTEM VALUE
+            SELECT event_id,name,'stadium' FROM candidates RETURNING id
+        ), new_screenings AS (
+            INSERT INTO screenings (event_id,venue_id,title_id,starts_at,format,ticket_paise)
+            SELECT c.event_id,c.venue_id,c.title_id,c.starts_at,c.format,c.ticket
+            FROM candidates c JOIN new_events e ON e.id=c.event_id RETURNING event_id
+        )
+        INSERT INTO seats (event_id,id,seat_class)
+        SELECT event_id, seat_id,
+               CASE WHEN seat_id <= 12 THEN 'recliner'
+                    WHEN seat_id <= 36 THEN 'premium' ELSE 'standard' END
+        FROM new_screenings CROSS JOIN LATERAL generate_series(1,96) seat_id
+    """, day=day)
+
+
 def ensure_schedule():
     with engine.begin() as db:
         day = sql(db, "SELECT (now() AT TIME ZONE 'Asia/Kolkata')::date").scalar_one()
         params = {"day": day}
         marker = "SELECT EXISTS (SELECT 1 FROM screenings WHERE starts_at >= ((CAST(:day AS date) + 6)::timestamp AT TIME ZONE 'Asia/Kolkata'))"
         if sql(db, marker, **params).scalar_one():
+            ensure_sports_schedule(db, day)
             return
         sql(db, "SELECT pg_advisory_xact_lock(238102026)")
         if sql(db, marker, **params).scalar_one():
+            ensure_sports_schedule(db, day)
             return
         for key, city, name, district in VENUES:
-            sql(db, "INSERT INTO venues VALUES (:key,:city,:name,:district) ON CONFLICT DO NOTHING",
+            sql(db, "INSERT INTO venues (id,city,name,district) VALUES (:key,:city,:name,:district) ON CONFLICT DO NOTHING",
                 key=key, city=city, name=name, district=district)
         for key, name, kind, genre, duration, description in TITLES:
-            sql(db, "INSERT INTO show_titles VALUES (:key,:name,:kind,:genre,:duration,:description) ON CONFLICT DO NOTHING",
+            sql(db, "INSERT INTO show_titles (id,name,kind,genre,duration_minutes,description) VALUES (:key,:name,:kind,:genre,:duration,:description) ON CONFLICT DO NOTHING",
                 key=key, name=name, kind=kind, genre=genre, duration=duration, description=description)
         sql(db, """
             WITH candidates AS MATERIALIZED (
@@ -76,6 +118,7 @@ def ensure_schedule():
             INSERT INTO seats (event_id, id)
             SELECT event_id, generate_series(1,48) FROM new_screenings
         """, **params)
+        ensure_sports_schedule(db, day)
 
 
 def read_catalog():
@@ -84,10 +127,11 @@ def read_catalog():
             "venues": [dict(x) for x in rows(db, "SELECT * FROM venues ORDER BY city, name")],
             "titles": [dict(x) for x in rows(db, "SELECT * FROM show_titles ORDER BY kind DESC, name")],
             "screenings": [dict(x) for x in rows(db, """
-                SELECT event_id, venue_id, title_id, ticket_paise, format,
+                SELECT event_id, venue_id, title_id, ticket_paise, format, l.row_count, l.column_count,
                        to_char(starts_at AT TIME ZONE 'Asia/Kolkata','YYYY-MM-DD') AS date,
                        to_char(starts_at AT TIME ZONE 'Asia/Kolkata','HH24:MI') AS time
-                FROM screenings WHERE starts_at > statement_timestamp()
+                FROM screenings sc JOIN events e ON e.id=sc.event_id JOIN layouts l ON l.id=e.layout_id
+                WHERE starts_at > statement_timestamp()
                 ORDER BY starts_at, format, event_id
             """)],
             "meals": MEALS,

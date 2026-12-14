@@ -10,10 +10,10 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Res
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from prometheus_client import CONTENT_TYPE_LATEST, Histogram, generate_latest
+from prometheus_client import CONTENT_TYPE_LATEST, Histogram
 from pydantic import BaseModel, Field, ValidationError
 
-from booking import catalog, orders, pagination, realtime, stripe_checkout, wizard_auth
+from booking import admin_catalog, catalog, observability, orders, pagination, pricing, realtime, refunds, stripe_checkout, tickets, waitlist, wizard_auth
 from booking.auth import admin_only, identity, password_hash, token, verify_password
 from booking.config import DEV, flag, validate_secrets
 from booking.db import engine, rows, sql
@@ -24,6 +24,7 @@ from booking.security import SECURITY_HEADERS, ip_key
 @asynccontextmanager
 async def lifespan(_):
     validate_secrets()
+    observability.start()
     yield
 
 
@@ -32,7 +33,11 @@ app = FastAPI(title="Frontrow booking", lifespan=lifespan,
               docs_url="/docs" if docs else None, redoc_url="/redoc" if docs else None,
               openapi_url="/openapi.json" if docs else None)
 app.include_router(catalog.router)
+app.include_router(admin_catalog.router)
 app.include_router(realtime.router)
+app.include_router(refunds.router)
+app.include_router(tickets.router)
+app.include_router(waitlist.router)
 app.include_router(wizard_auth.router)
 STATIC = Path(__file__).with_name("static")
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
@@ -47,16 +52,20 @@ latency = Histogram("booking_http_duration_seconds", "HTTP request latency", ["r
 async def measure(request, call_next):
     start = time.monotonic()
     status = 500
+    trace = observability.request_id(request)
     try:
         response = await call_next(request)
         status = response.status_code
         response.headers.update(SECURITY_HEADERS)
+        response.headers["X-Request-ID"] = trace
         if request.url.path.startswith("/auth/"):
             response.headers["Cache-Control"] = "no-store"
         return response
     finally:
         route = getattr(request.scope.get("route"), "path", "unmatched")
-        latency.labels(route, status).observe(time.monotonic() - start)
+        elapsed = time.monotonic() - start
+        latency.labels(route, status).observe(elapsed)
+        observability.log_request(request, route, status, elapsed, trace)
 
 
 class Credentials(BaseModel):
@@ -70,6 +79,11 @@ class Hold(BaseModel):
 
 class Checkout(BaseModel):
     meal: Literal["none", "popcorn", "combo"] = "none"
+    promo: str | None = Field(default=None, pattern=r"^[A-Za-z0-9-]{1,24}$")
+
+    @property
+    def code(self):
+        return self.promo.upper() if self.promo else None
 
 
 @app.get("/", include_in_schema=False)
@@ -126,12 +140,16 @@ def read_seats(event_id):
     with engine.connect() as db:
         states = rows(db, """
             WITH db_time AS MATERIALIZED (SELECT clock_timestamp() AS now)
-            SELECT s.id, CASE
+            SELECT s.id, s.seat_class, l.column_count, l.row_count,
+                   COALESCE(sc.ticket_paise,0) * CASE s.seat_class
+                     WHEN 'premium' THEN 120 WHEN 'recliner' THEN 150 ELSE 100 END / 100 AS price_paise,
+                   CASE
                        WHEN c.seat_id IS NOT NULL THEN 'BOOKED'
                        WHEN s.expires_at > db_time.now THEN 'HELD'
                        ELSE 'AVAILABLE' END AS state,
                    CASE WHEN c.seat_id IS NULL AND s.expires_at > db_time.now THEN s.expires_at END AS expires_at
-            FROM seats s CROSS JOIN db_time
+            FROM seats s JOIN events e ON e.id=s.event_id JOIN layouts l ON l.id=e.layout_id
+            LEFT JOIN screenings sc ON sc.event_id=e.id CROSS JOIN db_time
             LEFT JOIN confirmed_seats c ON (c.event_id, c.seat_id) = (s.event_id, s.id)
             WHERE s.event_id = :event ORDER BY s.id
         """, event=event_id)
@@ -150,23 +168,26 @@ def seats(event_id: int, request: Request):
 
 def render_seat_grid(grid):
     fragments = []
-    for offset in range(0, len(grid), 8):
-        row = grid[offset:offset + 8]
-        row_number = offset // 8
-        row_name = chr(65 + row_number) if row_number < 26 else str(row_number + 1)
-        fragments.append(f'<div class="seat-row"><span class="row-name" aria-hidden="true">{row_name}</span>')
+    columns = grid[0]["column_count"] if grid else 8
+    for offset in range(0, len(grid), columns):
+        row = grid[offset:offset + columns]
+        row_name = chr(65 + offset // columns)
+        fragments.append(f'<div class="seat-row layout-{columns}"><span class="row-name" aria-hidden="true">{row_name}</span>')
         for index, seat in enumerate(row):
-            column = index + 2 + (index >= 4)
+            column = index + 2 + (index >= columns // 2)
             label = f"{row_name}{index + 1}"
             state = seat["state"]
+            seat_class = seat["seat_class"]
             pressed = 'aria-pressed="false"' if state == "AVAILABLE" else ""
             fragments.append(
                 f'<button type="button" class="seat seat-column-{column}" '
                 f'data-seat="{seat["id"]}" data-label="{label}" data-state="{state}" '
+                f'data-seat-class="{seat_class}" data-price="{seat["price_paise"]}" '
+                f'title="{seat_class.title()} · ₹{seat["price_paise"] / 100:g}" '
                 f'aria-label="Seat {label}, {state.lower()}" {pressed}>'
                 f'{index + 1}</button>'
             )
-        fragments.append(f'<span class="row-name" aria-hidden="true">{row_name}</span></div>')
+        fragments.append(f'<span class="row-name row-end" aria-hidden="true">{row_name}</span></div>')
     return "".join(fragments)
 
 
@@ -182,6 +203,7 @@ def hold(event_id: int, payload: Hold, user: User, key: Key, request: Request):
     )
     if status == 201:
         realtime.publish_seats(event_id)
+    observability.HOLD.labels("held" if status == 201 else "conflict" if status == 409 else "rejected").inc()
     return JSONResponse(dict(sorted(body.items())), status_code=status)
 
 
@@ -189,14 +211,27 @@ def hold(event_id: int, payload: Hold, user: User, key: Key, request: Request):
 def checkout(order_id: UUID, user: User, key: Key, request: Request, payload: Checkout | None = None):
     rate_limit(request, user["id"])
     meal = payload.meal if payload else "none"
+    code = payload.code if payload else None
     payment_kind = "stripe" if stripe_checkout.ENABLED else "mock"
+    fingerprint = [str(order_id), meal, code] if code else [str(order_id), meal] if meal != "none" else str(order_id)
     status, body = orders.idempotent(
-        user["id"], "checkout", key, str(order_id) if meal == "none" else [str(order_id), meal],
-        lambda db: orders.checkout(db, user["id"], order_id, meal, payment_kind),
+        user["id"], "checkout", key, fingerprint,
+        lambda db: orders.checkout(db, user["id"], order_id, meal, payment_kind, code),
     )
     if status == 202 and body.get("payment_kind", "mock") == "mock":
         provider("PUT", f"/payments/{order_id}")
     return JSONResponse(dict(sorted(body.items())), status_code=status)
+
+
+@app.post("/orders/{order_id}/quote")
+def quote(order_id: UUID, user: User, payload: Checkout):
+    with engine.begin() as db:
+        order = orders.lock_order(db, order_id)
+        if not order or order["user_id"] != user["id"]:
+            raise HTTPException(404, "Order not found")
+        if order["status"] != "PENDING_PAYMENT" or order["expires_at"] <= orders.database_time(db):
+            raise HTTPException(409, "The seat hold has expired")
+        return pricing.quote(db, order, payload.meal, payload.code)
 
 
 @app.post("/orders/{order_id}/payment-link")
@@ -308,11 +343,26 @@ def stats(_: Admin, cursor: str | None = Query(None, max_length=128),
             SELECT count(*) FROM orders o JOIN notifications n ON n.order_id = o.id
             WHERE n.kind = 'EXPIRED' AND o.cancelled_at IS NULL AND o.expires_at <= n.created_at
         """).scalar_one()
+        metrics = sql(db, """
+            SELECT COALESCE(sum(total_paise) FILTER (WHERE status='CONFIRMED' AND NOT refund_due),0) AS revenue_paise,
+                   count(*) FILTER (WHERE refund_due) AS refunds_due,
+                   count(*) FILTER (WHERE status='FAILED') AS failed_payments,
+                   (SELECT count(*) FROM confirmed_seats) AS occupied_seats,
+                   (SELECT count(*) FROM seats) AS seats
+            FROM orders
+        """).mappings().one()
     items, next_cursor = pagination.page(recent, limit)
-    return {"transitions": [dict(r) for r in totals], "hold_expiries": expiries,
+    return {"overview": dict(metrics), "transitions": [dict(r) for r in totals], "hold_expiries": expiries,
             "recent_orders": [dict(r) for r in items], "next_cursor": next_cursor}
 
 
 @app.get("/metrics")
-def metrics(_: Admin):
-    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
+def metrics(request: Request):
+    authorization = request.headers.get("Authorization", "")
+    kind, _, bearer = authorization.partition(" ")
+    scrape = os.getenv("METRICS_BEARER_TOKEN", "")
+    if kind.lower() != "bearer" or not bearer:
+        raise HTTPException(401, "Bearer token required")
+    if not scrape or not hmac.compare_digest(bearer.encode(), scrape.encode()):
+        admin_only(identity(bearer))
+    return Response(observability.render_metrics(), media_type=CONTENT_TYPE_LATEST)
