@@ -72,13 +72,15 @@ def ensure_schedule():
     with engine.begin() as db:
         day = sql(db, "SELECT (now() AT TIME ZONE 'Asia/Kolkata')::date").scalar_one()
         params = {"day": day}
-        marker = "SELECT EXISTS (SELECT 1 FROM screenings WHERE starts_at >= ((CAST(:day AS date) + 6)::timestamp AT TIME ZONE 'Asia/Kolkata'))"
-        if sql(db, marker, **params).scalar_one():
-            ensure_sports_schedule(db, day)
-            return
+        # Serialize first-time sports inventory on existing demo databases too.
         sql(db, "SELECT pg_advisory_xact_lock(238102026)")
+        marker = """
+            SELECT count(DISTINCT title_id) = 5 FROM screenings
+            WHERE title_id IN ('orbit','after-hours','dunes','midnight','football-city-derby')
+              AND starts_at >= ((CAST(:day AS date) + 6)::timestamp AT TIME ZONE 'Asia/Kolkata')
+              AND starts_at < ((CAST(:day AS date) + 7)::timestamp AT TIME ZONE 'Asia/Kolkata')
+        """
         if sql(db, marker, **params).scalar_one():
-            ensure_sports_schedule(db, day)
             return
         for key, city, name, district in VENUES:
             sql(db, "INSERT INTO venues (id,city,name,district) VALUES (:key,:city,:name,:district) ON CONFLICT DO NOTHING",
@@ -101,7 +103,8 @@ def ensure_schedule():
                     SELECT ((CAST(:day AS date) + d.day_offset) + f.slot)
                            AT TIME ZONE 'Asia/Kolkata' AS starts_at
                 ) s
-                WHERE (f.format <> '3D' OR t.id IN ('orbit', 'dunes'))
+                WHERE v.venue_type <> 'STADIUM' AND t.category <> 'SPORTS'
+                  AND (f.format <> '3D' OR t.id IN ('orbit', 'dunes'))
                   AND ((t.kind = 'LIVE') = (v.name = 'The Assembly'))
                   AND NOT EXISTS (
                     SELECT 1 FROM screenings sc WHERE sc.venue_id = v.id AND sc.title_id = t.id

@@ -12,7 +12,7 @@ from booking.db import engine, rows, sql
 COMPOSE = ["docker", "compose", "-f", "compose.yaml", "-f", "compose.test.yaml"]
 
 
-def seed(vus, iterations):
+def seed(iterations):
     with engine.begin() as db:
         event = sql(db, "INSERT INTO events (name) VALUES ('k6') RETURNING id").scalar_one()
         sql(db, "INSERT INTO seats (event_id, id) SELECT :event, generate_series(1, :count)",
@@ -21,7 +21,7 @@ def seed(vus, iterations):
             INSERT INTO users (username, password_hash)
             SELECT 'k6-' || gen_random_uuid(), 'unused' FROM generate_series(1, :count)
             RETURNING id
-        """, count=vus).scalars().all()
+        """, count=iterations).scalars().all()
     return event, ",".join(token(user, False) for user in ids)
 
 
@@ -37,7 +37,7 @@ def main():
     parser.add_argument("--iterations", type=int, default=300)
     parser.add_argument("--flush", action="store_true")
     args = parser.parse_args()
-    event, tokens = seed(args.vus, args.iterations)
+    event, tokens = seed(args.iterations)
     env = dict(os.environ, EVENT_ID=str(event), BENCH_TOKENS=tokens, BENCH_VUS=str(args.vus),
                BENCH_ITERATIONS=str(args.iterations), PROVIDER_URL="http://provider:3101",
                PROVIDER_TOKEN=os.getenv("PROVIDER_TOKEN", "local-provider-control"))

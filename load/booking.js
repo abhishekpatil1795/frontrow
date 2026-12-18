@@ -25,7 +25,9 @@ export const options = {
 export default function () {
   const start = Date.now();
   const seat = exec.scenario.iterationInTest + 1;
-  const user = tokens[exec.vu.idInTest - 1];
+  // Shared iterations are distributed unevenly. Each journey gets a distinct
+  // buyer so a fast VU cannot exhaust a single buyer's event quota.
+  const user = tokens[exec.scenario.iterationInTest];
   const headers = { Authorization: 'Bearer ' + user, 'Content-Type': 'application/json' };
   const params = (key, name) => ({
     headers: { ...headers, 'Idempotency-Key': key },

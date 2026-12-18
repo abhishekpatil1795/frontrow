@@ -8,6 +8,9 @@ def test_football_matches_use_stadium_inventory(client):
     assert catalog.status_code == 200, catalog.text
     data = catalog.json()
     title = next(item for item in data["titles"] if item["category"] == "SPORTS")
+    stadium_ids = {v["id"] for v in data["venues"] if v["venue_type"] == "STADIUM"}
+    for show in data["screenings"]:
+        assert (show["title_id"] == title["id"]) == (show["venue_id"] in stadium_ids)
     stadium = next(item for item in data["venues"] if item["venue_type"] == "STADIUM")
     match = next(item for item in data["screenings"]
                  if item["title_id"] == title["id"] and item["venue_id"] == stadium["id"])
